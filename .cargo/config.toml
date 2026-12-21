@@ -1,0 +1,5 @@
+[build]
+# sccache expands cargo's @argfile, so gpui-component's long rustc command line
+# fails with os error 206 on Windows. A RUSTC_WRAPPER environment variable
+# overrides this, so unset it too (`$env:RUSTC_WRAPPER = ''`).
+rustc-wrapper = ""

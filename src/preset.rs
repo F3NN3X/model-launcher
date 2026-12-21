@@ -1,0 +1,357 @@
+//! A preset: one model and how its engine should serve it.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{engine::Engine, packs};
+
+/// A setting picked from a fixed list, which depends on the engine.
+pub trait Choice: Copy + PartialEq + 'static {
+    fn options(engine: Engine) -> &'static [Self];
+    fn label(self) -> &'static str;
+    /// What picking it means, shown under the setting's title.
+    fn about(self, engine: Engine) -> &'static str;
+}
+
+/// Qwen4's native context, and the largest one offered.
+pub const NATIVE_CONTEXT: u32 = 1_048_576;
+/// The largest context whose uncompressed KV cache fits a 32 GB card.
+const BF16_CONTEXT: u32 = 150_000;
+
+/// The most tokens a conversation can hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ContextSize(pub u32);
+
+impl Choice for ContextSize {
+    fn options(engine: Engine) -> &'static [Self] {
+        match engine {
+            Engine::Basalt => &[
+                Self(160_000),
+                Self(262_144),
+                Self(524_288),
+                Self(NATIVE_CONTEXT),
+            ],
+            _ => &[Self(100_000), Self(160_000), Self(200_000), Self(262_000)],
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self.0 {
+            100_000 => "100,000",
+            160_000 => "160,000",
+            200_000 => "200,000",
+            262_000 => "262,000",
+            262_144 => "262,144",
+            524_288 => "524,288",
+            NATIVE_CONTEXT => "1,048,576",
+            _ => "Custom",
+        }
+    }
+
+    fn about(self, _: Engine) -> &'static str {
+        match self.0 {
+            100_000 => "Tokens. Leaves room for the bf16 KV cache",
+            160_000 => "Tokens. Just enough for long Claude Code sessions",
+            200_000 => "Tokens. Needs a compressed KV cache",
+            262_000 => "Tokens. The most ninfer takes; best with the nvfp4 KV cache",
+            262_144 => "Tokens. As fast as 160,000, since memory is only used as it fills",
+            524_288 => "Tokens",
+            NATIVE_CONTEXT => "Tokens. The model's native maximum; always uses the nvfp4 KV cache",
+            _ => "Tokens, as set in config.toml",
+        }
+    }
+}
+
+/// How the conversation's memory is stored on the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kv {
+    Nvfp4,
+    Int8,
+    Fp16,
+    K8v4,
+    Fp8,
+    Bf16,
+}
+
+impl Choice for Kv {
+    fn options(engine: Engine) -> &'static [Self] {
+        match engine {
+            Engine::Basalt => &[Self::Nvfp4, Self::Int8, Self::Fp16, Self::K8v4],
+            _ => &[Self::K8v4, Self::Nvfp4, Self::Fp8, Self::Int8, Self::Bf16],
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Nvfp4 => "nvfp4",
+            Self::Int8 => "int8",
+            Self::Fp16 => "fp16",
+            Self::K8v4 => "k8v4",
+            Self::Fp8 => "fp8",
+            Self::Bf16 => "bf16",
+        }
+    }
+
+    fn about(self, engine: Engine) -> &'static str {
+        match (self, engine) {
+            (Self::Nvfp4, Engine::Basalt) => {
+                "Smallest, and fastest in long conversations; tiny quality cost"
+            }
+            (Self::Nvfp4, _) => "Smallest; may repeat itself in very long agent sessions",
+            (Self::Int8, Engine::Basalt) => {
+                "Basalt's quality pick; slower when two long conversations run"
+            }
+            (Self::Int8, _) => "8-bit integers; larger",
+            (Self::Fp16, _) => "The engine's own default, and the largest",
+            (Self::K8v4, Engine::Basalt) => "Accepted, but not measured on Qwen4",
+            (Self::K8v4, _) => "More exact than nvfp4 for a little more memory",
+            (Self::Fp8, _) => "8-bit floats for keys and values",
+            (Self::Bf16, _) => "Uncompressed; above 150,000 tokens nvfp4 is used instead",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vision {
+    /// On; Basalt then takes memory for it only while it reads an image.
+    Dynamic,
+    Off,
+}
+
+impl Choice for Vision {
+    fn options(_: Engine) -> &'static [Self] {
+        &[Self::Dynamic, Self::Off]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dynamic => "Images and video",
+            Self::Off => "Text only",
+        }
+    }
+
+    fn about(self, engine: Engine) -> &'static str {
+        match (self, engine) {
+            (Self::Dynamic, Engine::Basalt) => "Uses video memory only while it reads an image",
+            (Self::Dynamic, _) => "Takes about 1 GB of video memory all the time",
+            (Self::Off, _) => "Requests with images are refused",
+        }
+    }
+}
+
+/// Guessing tokens ahead. Greedy output is the same either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Drafter {
+    Dflash2,
+    Mtp,
+    Off,
+}
+
+impl Choice for Drafter {
+    fn options(engine: Engine) -> &'static [Self] {
+        match engine {
+            Engine::Basalt => &[Self::Dflash2, Self::Mtp, Self::Off],
+            _ => &[Self::Mtp, Self::Dflash2],
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dflash2 => "DFlash 2",
+            Self::Mtp => "MTP",
+            Self::Off => "Off",
+        }
+    }
+
+    fn about(self, engine: Engine) -> &'static str {
+        match (self, engine) {
+            (Self::Dflash2, Engine::Basalt) => "Fastest, most of all on code, JSON and tool calls",
+            (Self::Dflash2, _) => "Faster when much of the prompt is cached",
+            (Self::Mtp, Engine::Basalt) => "Faster than no drafting, slower than DFlash 2",
+            (Self::Mtp, _) => "Works with every model",
+            (Self::Off, _) => "One token at a time; the slowest",
+        }
+    }
+}
+
+/// Where Basalt reads the n-gram table from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NgramTable {
+    Direct,
+    Ram,
+}
+
+impl Choice for NgramTable {
+    fn options(_: Engine) -> &'static [Self] {
+        &[Self::Direct, Self::Ram]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "From the SSD",
+            Self::Ram => "In RAM",
+        }
+    }
+
+    fn about(self, _: Engine) -> &'static str {
+        match self {
+            Self::Direct => "Takes no RAM",
+            Self::Ram => "Reads faster, but locks about 10.7 GiB of RAM",
+        }
+    }
+}
+
+/// Seconds without requests before Basalt unloads the model; 0 keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct IdleUnload(pub u32);
+
+impl Choice for IdleUnload {
+    fn options(_: Engine) -> &'static [Self] {
+        &[Self(0), Self(300), Self(900), Self(1800), Self(3600)]
+    }
+
+    fn label(self) -> &'static str {
+        match self.0 {
+            0 => "Never",
+            300 => "After 5 minutes",
+            900 => "After 15 minutes",
+            1800 => "After 30 minutes",
+            3600 => "After 1 hour",
+            _ => "Custom",
+        }
+    }
+
+    fn about(self, _: Engine) -> &'static str {
+        match self.0 {
+            0 => "The model stays in video memory until the server stops",
+            _ => "Frees the memory; the next request waits while it loads again",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preset {
+    pub name: String,
+    pub engine: Engine,
+    /// The model's file name in the engine's models folder.
+    pub model: String,
+    pub context: ContextSize,
+    pub kv: Kv,
+    pub vision: Vision,
+    pub drafter: Drafter,
+    pub ngram_table: NgramTable,
+    pub ram_cap_gib: u32,
+    pub idle_unload_secs: IdleUnload,
+    pub parallel: u32,
+}
+
+/// Measured best with Basalt on an RTX 5090 with 64 GB of RAM.
+impl Default for Preset {
+    fn default() -> Self {
+        Self {
+            name: "New preset".into(),
+            engine: Engine::Basalt,
+            model: String::new(),
+            context: ContextSize(262_144),
+            kv: Kv::Nvfp4,
+            vision: Vision::Dynamic,
+            drafter: Drafter::Dflash2,
+            ngram_table: NgramTable::Direct,
+            ram_cap_gib: 10,
+            idle_unload_secs: IdleUnload(0),
+            parallel: 2,
+        }
+    }
+}
+
+impl Preset {
+    /// The same preset for another model. Another engine has other choices, so
+    /// its settings then start from that engine's defaults.
+    pub fn with_model(self, engine: Engine, model: String) -> Self {
+        if engine == self.engine {
+            return Self { model, ..self };
+        }
+        let fresh = Self {
+            name: self.name,
+            parallel: self.parallel,
+            engine,
+            model,
+            ..Self::default()
+        };
+        if !engine.is_ninfer() {
+            return fresh;
+        }
+        Self {
+            context: ContextSize(160_000),
+            kv: Kv::K8v4,
+            vision: Vision::Off,
+            drafter: Drafter::Mtp,
+            ..fresh
+        }
+    }
+
+    /// The KV format used: a 1M context keeps every expert on the card only
+    /// with nvfp4, and bf16 does not fit beside a long one.
+    pub fn effective_kv(&self) -> Kv {
+        let too_large = self.kv == Kv::Bf16 && self.context.0 > BF16_CONTEXT;
+        if self.context.0 >= NATIVE_CONTEXT || too_large {
+            Kv::Nvfp4
+        } else {
+            self.kv
+        }
+    }
+
+    /// The drafter used: DFlash 2 needs weights that not every model has.
+    pub fn effective_drafter(&self) -> Drafter {
+        if self.engine == Engine::Ninfer && !packs::has_dflash2(&self.model) {
+            Drafter::Mtp
+        } else {
+            self.drafter
+        }
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision == Vision::Dynamic && packs::can_see(&self.model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_engine_brings_its_own_defaults() {
+        let basalt = Preset {
+            name: "Mine".into(),
+            parallel: 4,
+            ram_cap_gib: 6,
+            ..Preset::default()
+        };
+        let ninfer = basalt.clone().with_model(Engine::Ninfer, "m.ninfer".into());
+        assert_eq!((ninfer.name.as_str(), ninfer.parallel), ("Mine", 4));
+        assert!(Kv::options(Engine::Ninfer).contains(&ninfer.kv));
+        assert!(ContextSize::options(Engine::Ninfer).contains(&ninfer.context));
+        assert!(Drafter::options(Engine::Ninfer).contains(&ninfer.drafter));
+
+        let same = basalt.clone().with_model(Engine::Basalt, "b.basalt".into());
+        assert_eq!(same.ram_cap_gib, 6);
+    }
+
+    #[test]
+    fn bf16_gives_way_to_a_long_context() {
+        let preset = |context| Preset {
+            engine: Engine::Ninfer,
+            kv: Kv::Bf16,
+            context: ContextSize(context),
+            ..Preset::default()
+        };
+        assert_eq!(preset(100_000).effective_kv(), Kv::Bf16);
+        assert_eq!(preset(160_000).effective_kv(), Kv::Nvfp4);
+    }
+}

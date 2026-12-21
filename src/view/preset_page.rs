@@ -1,0 +1,235 @@
+//! The form for the selected preset.
+
+use gpui_kit::component::{
+    Disableable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariant},
+    h_flex,
+    input::{Input, NumberInput},
+    select::Select,
+    v_flex,
+};
+use gpui_kit::{
+    AnyElement, Context, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
+    Window, div, px,
+};
+
+use super::{Launcher, form::Options};
+use crate::{
+    engine::Engine,
+    jobs::gib,
+    packs,
+    preset::{Choice, NATIVE_CONTEXT},
+    system, ui,
+};
+
+const WIDE: f32 = 340.;
+const NARROW: f32 = 180.;
+
+impl Launcher {
+    pub(super) fn preset_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (f, p) = (&self.fields, self.config.preset());
+        let running = self.server.read(cx).launch().is_some();
+        let header = ui::page_header(
+            p.name.clone(),
+            "Changes are saved as you make them and used at the next start",
+            h_flex()
+                .gap(px(8.))
+                .child(
+                    Button::new("duplicate")
+                        .label("Duplicate")
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| this.duplicate(window, cx))),
+                )
+                .child(
+                    Button::new("delete")
+                        .label("Delete")
+                        .outline()
+                        .small()
+                        .disabled(self.config.presets.len() == 1)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)),
+                        ),
+                ),
+        );
+
+        let model = ui::card([
+            ui::row(
+                "Preset name",
+                None,
+                div()
+                    .w(px(WIDE))
+                    .child(Input::new(&f.name).aria_label("Preset name")),
+            ),
+            ui::row(
+                "Model",
+                Some(self.model_about()),
+                div().w(px(WIDE)).child(
+                    Select::new(&f.model)
+                        .accessibility_label("Model")
+                        .placeholder("Choose a model"),
+                ),
+            ),
+        ]);
+
+        let forced_kv = p.effective_kv() != p.kv || p.context.0 >= NATIVE_CONTEXT;
+        let kv_about = if forced_kv {
+            "nvfp4 is used, since nothing larger fits this context".into()
+        } else {
+            p.kv.about(p.engine).into()
+        };
+        let is_basalt = p.engine == Engine::Basalt;
+        let basalt_only = |row: AnyElement| is_basalt.then_some(row);
+        let memory = [
+            Some(choice_row("Context", &f.context, p.context, p.engine)),
+            Some(ui::row(
+                "KV cache",
+                Some(kv_about),
+                div()
+                    .w(px(NARROW))
+                    .child(Select::new(&f.kv).accessibility_label("KV cache")),
+            )),
+            basalt_only(choice_row(
+                "N-gram table",
+                &f.ngram_table,
+                p.ngram_table,
+                p.engine,
+            )),
+            basalt_only(ui::row(
+                "RAM limit",
+                Some(ram_about(p.ram_cap_gib, running)),
+                div().w(px(NARROW)).child(
+                    NumberInput::new(&f.ram_cap)
+                        .accessibility_label("RAM limit, GiB")
+                        .suffix("GiB"),
+                ),
+            )),
+            basalt_only(choice_row(
+                "Unload when idle",
+                &f.idle_unload,
+                p.idle_unload_secs,
+                p.engine,
+            )),
+        ];
+
+        let sees = packs::can_see(&p.model);
+        let drafting = if p.effective_drafter() == p.drafter {
+            choice_row("Drafting", &f.drafter, p.drafter, p.engine)
+        } else {
+            fixed_row("Drafting", "This model only has MTP")
+        };
+        let requests = [
+            // NInfer-all decides this by itself.
+            (p.engine != Engine::NinferAll).then_some(drafting),
+            Some(if sees {
+                choice_row("Vision", &f.vision, p.vision, p.engine)
+            } else {
+                fixed_row("Vision", "This model only reads text")
+            }),
+            Some(ui::row(
+                "Requests at once",
+                Some("1 to 64; more wait their turn".into()),
+                div()
+                    .w(px(NARROW))
+                    .child(NumberInput::new(&f.parallel).accessibility_label("Requests at once")),
+            )),
+        ];
+
+        v_flex()
+            .gap(px(24.))
+            .child(header)
+            .child(ui::section("Model", None, model))
+            .child(ui::section(
+                "Memory",
+                None,
+                ui::card(memory.into_iter().flatten()),
+            ))
+            .child(ui::section(
+                "Requests",
+                None,
+                ui::card(requests.into_iter().flatten()),
+            ))
+            .into_any_element()
+    }
+
+    fn model_about(&self) -> SharedString {
+        let preset = self.config.preset();
+        if preset.model.is_empty() {
+            return match self.packs.len() {
+                0 => {
+                    "None found; get one on the Models page, or set the folders in Settings".into()
+                }
+                n => format!("{n} found").into(),
+            };
+        }
+        let found = self
+            .packs
+            .iter()
+            .find(|pack| pack.engine == preset.engine && pack.file == preset.model);
+        match found {
+            Some(pack) => {
+                let size = gib(pack.bytes);
+                packs::about(&pack.file)
+                    .map_or(size.clone(), |about| format!("{about} · {size}"))
+                    .into()
+            }
+            None => {
+                let path = self.config.model_path(preset.engine, &preset.model);
+                format!("{} was not found", path.display()).into()
+            }
+        }
+    }
+
+    fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = SharedString::from(format!("Delete “{}”?", self.config.preset().name));
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .title(title.clone())
+                .description("The preset is removed. The model file stays.")
+                .show_cancel(true)
+                .ok_text("Delete")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |view, cx| view.delete(window, cx));
+                    true
+                })
+        });
+    }
+}
+
+fn choice_row<T: Choice>(
+    title: &'static str,
+    state: &Entity<Options>,
+    value: T,
+    engine: Engine,
+) -> AnyElement {
+    ui::row(
+        title,
+        Some(value.about(engine).into()),
+        div().w(px(NARROW)).child(
+            Select::new(state)
+                .accessibility_label(title)
+                .placeholder(value.label()),
+        ),
+    )
+}
+
+/// A setting the model leaves no choice in.
+fn fixed_row(title: &'static str, why: &'static str) -> AnyElement {
+    ui::row(title, Some(why.into()), div())
+}
+
+/// Basalt keeps 2 GiB for the system on top of the limit, and other apps need
+/// some room too. A running server holds RAM that the next start gets back, so
+/// what is free then says nothing.
+fn ram_about(cap: u32, running: bool) -> SharedString {
+    match system::free_ram_gib().filter(|_| !running) {
+        Some(free) if free < f64::from(cap) + 4. => {
+            format!("Only {free:.0} GiB is free now, which is tight for this limit").into()
+        }
+        Some(free) => format!("For reading long prompts; {free:.0} GiB is free now").into(),
+        None => "For reading long prompts; more than 6 GiB gains little".into(),
+    }
+}

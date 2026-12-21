@@ -1,0 +1,199 @@
+//! Settings shared by every preset.
+
+use std::path::PathBuf;
+
+use gpui_kit::component::{
+    WindowExt as _,
+    button::Button,
+    h_flex,
+    input::{Input, InputState, NumberInput},
+    notification::Notification,
+    switch::Switch,
+    v_flex,
+};
+use gpui_kit::{
+    AnyElement, Context, Entity, IntoElement, ParentElement as _, PathPromptOptions, SharedString,
+    Styled as _, Window, div, px,
+};
+
+use super::Launcher;
+use crate::{config::Config, engine::Engine, packs::Pack, startup, ui};
+
+impl Launcher {
+    pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let f = &self.fields;
+        let folder = |id: &'static str, label: &'static str, input: &Entity<InputState>| {
+            let state = input.clone();
+            h_flex()
+                .gap(px(8.))
+                .child(div().w(px(280.)).child(Input::new(input).aria_label(label)))
+                .child(
+                    Button::new(id)
+                        .label("Browse…")
+                        .accessibility_label(format!("Browse for the {label}"))
+                        .outline()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.browse(state.clone(), window, cx)
+                        })),
+                )
+        };
+        let found = |engine: Engine| -> SharedString {
+            match self.models_in_own_folder(engine) {
+                0 => format!("No .{} files found here", engine.extension()).into(),
+                1 => "1 model found".into(),
+                n => format!("{n} models found").into(),
+            }
+        };
+        let found_inside = |engine: Engine| -> SharedString {
+            match self.models_in_own_folder(engine) {
+                0 => "No models found in its models folder".into(),
+                1 => "1 model found in its models folder".into(),
+                n => format!("{n} models found in its models folder").into(),
+            }
+        };
+        let engines = ui::card([
+            ui::row(
+                "Basalt",
+                Some("The unpacked release".into()),
+                folder("browse-basalt", "Basalt folder", &f.basalt_dir),
+            ),
+            ui::row(
+                "Basalt models",
+                Some(found(Engine::Basalt)),
+                folder(
+                    "browse-models",
+                    "Basalt models folder",
+                    &f.basalt_models_dir,
+                ),
+            ),
+            ui::row(
+                "ninfer",
+                Some(found_inside(Engine::Ninfer)),
+                folder("browse-ninfer", "ninfer folder", &f.ninfer_dir),
+            ),
+            ui::row(
+                "NInfer-all",
+                Some(found_inside(Engine::NinferAll)),
+                folder("browse-ninfer-all", "NInfer-all folder", &f.ninfer_all_dir),
+            ),
+        ]);
+        let server = ui::card([ui::row(
+            "Port",
+            Some("Apps kept up to date follow it at the next start".into()),
+            div()
+                .w(px(140.))
+                .child(NumberInput::new(&f.port).accessibility_label("Port")),
+        )]);
+        let app = ui::card([
+            ui::row(
+                "Start with Windows",
+                Some("In the tray, without this window".into()),
+                Switch::new("startup")
+                    .accessibility_label("Start with Windows")
+                    .checked(self.starts_with_windows)
+                    .on_change(cx.listener(|this, on: &bool, window, cx| {
+                        if let Err(err) = startup::set(*on) {
+                            let note = format!("Start with Windows was not changed: {err}");
+                            window.push_notification(Notification::error(note), cx);
+                        }
+                        this.starts_with_windows = startup::enabled();
+                        cx.notify();
+                    })),
+            ),
+            ui::row(
+                "Start the server with the app",
+                Some("Runs the preset selected last".into()),
+                Switch::new("start-server")
+                    .accessibility_label("Start the server with the app")
+                    .checked(self.config.start_server)
+                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                        let config = Config {
+                            start_server: *on,
+                            ..this.config.clone()
+                        };
+                        this.set_config(config, cx);
+                    })),
+            ),
+        ]);
+        v_flex()
+            .gap(px(24.))
+            .child(ui::page_header(
+                "Settings",
+                "Folders and the port are used at the next start",
+                div(),
+            ))
+            .child(ui::section("Engines", None, engines))
+            .child(ui::section("Server", None, server))
+            .child(ui::section("App", None, app))
+            .into_any_element()
+    }
+
+    fn models_in_own_folder(&self, engine: Engine) -> usize {
+        let dir = self.config.models_dir(engine);
+        let here = |pack: &&Pack| pack.engine == engine && pack.dir == dir;
+        self.packs.iter().filter(here).count()
+    }
+
+    /// Let the user pick a folder for `input`.
+    fn browse(&mut self, input: Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_folder(None, window, cx, move |this, path, window, cx| {
+            let (f, config) = (&this.fields, this.config.clone());
+            let config = if input == f.basalt_dir {
+                Config {
+                    basalt_dir: path,
+                    ..config
+                }
+            } else if input == f.basalt_models_dir {
+                Config {
+                    basalt_models_dir: path,
+                    ..config
+                }
+            } else if input == f.ninfer_dir {
+                Config {
+                    ninfer_dir: path,
+                    ..config
+                }
+            } else {
+                Config {
+                    ninfer_all_dir: path,
+                    ..config
+                }
+            };
+            this.set_config(config, cx);
+            this.sync(false, window, cx);
+            this.rescan(window, cx);
+        });
+    }
+
+    /// Let the user pick a folder, and go on with it if they do.
+    pub(super) fn pick_folder(
+        &mut self,
+        button: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: button,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(picked) = picked.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| match picked {
+                Ok(Some(paths)) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        then(this, path, window, cx);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let note = format!("The folder dialog did not open: {err:#}");
+                    window.push_notification(Notification::error(note), cx);
+                }
+            });
+        })
+        .detach();
+    }
+}

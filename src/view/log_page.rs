@@ -1,0 +1,78 @@
+//! What Basalt prints, newest at the bottom.
+
+use gpui_kit::component::{
+    Disableable as _, Sizable as _, button::Button, scroll::ScrollableElement as _, v_flex,
+};
+use gpui_kit::{
+    AnyElement, ClipboardItem, Context, IntoElement, ParentElement as _, Styled as _, div, list, px,
+};
+
+use super::Launcher;
+use crate::ui;
+
+impl Launcher {
+    pub(super) fn log_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let server = self.server.read(cx);
+        let empty = server.log().is_empty();
+        let header = ui::page_header(
+            "Server log",
+            "The last start, up to 5,000 lines",
+            Button::new("copy-log")
+                .label("Copy all")
+                .outline()
+                .small()
+                .disabled(empty)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let lines: Vec<&str> = this
+                        .server
+                        .read(cx)
+                        .log()
+                        .iter()
+                        .map(|line| line.as_ref())
+                        .collect();
+                    let text = lines.join("\n");
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                })),
+        );
+        let body = if empty {
+            ui::note("Nothing yet. The log fills when a server starts.").into_any_element()
+        } else {
+            let state = server.log_list().clone();
+            let lines = self.server.clone();
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(ui::color::well())
+                .child(
+                    div()
+                        .size_full()
+                        .child(
+                            list(state.clone(), move |ix, _, cx| {
+                                let line = lines.read(cx).log().get(ix).cloned();
+                                ui::text(div(), ui::CAPTION)
+                                    .w_full()
+                                    .min_h(px(ui::CAPTION.1))
+                                    .font_family("Cascadia Mono")
+                                    .text_color(ui::color::text_secondary())
+                                    .children(line)
+                                    .into_any_element()
+                            })
+                            .size_full(),
+                        )
+                        .vertical_scrollbar(&state),
+                )
+                .into_any_element()
+        };
+        v_flex()
+            .size_full()
+            .gap(px(16.))
+            .px(px(32.))
+            .py(px(24.))
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+}

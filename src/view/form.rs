@@ -1,0 +1,316 @@
+//! The form's fields, and keeping them and the settings the same.
+
+use gpui_kit::component::{
+    IndexPath,
+    input::{InputEvent, InputState},
+    select::{SelectEvent, SelectState},
+};
+use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Subscription, Window};
+
+use super::Launcher;
+use crate::{
+    config::Config,
+    engine::Engine,
+    packs::{self, Pack},
+    preset::{Choice, ContextSize, Drafter, IdleUnload, Kv, NgramTable, Preset, Vision},
+};
+
+pub(super) type Options = SelectState<Vec<SharedString>>;
+
+pub(super) struct Fields {
+    pub name: Entity<InputState>,
+    pub model: Entity<Options>,
+    pub context: Entity<Options>,
+    pub kv: Entity<Options>,
+    pub drafter: Entity<Options>,
+    pub ngram_table: Entity<Options>,
+    pub idle_unload: Entity<Options>,
+    pub vision: Entity<Options>,
+    pub ram_cap: Entity<InputState>,
+    pub parallel: Entity<InputState>,
+    pub basalt_dir: Entity<InputState>,
+    pub basalt_models_dir: Entity<InputState>,
+    pub ninfer_dir: Entity<InputState>,
+    pub ninfer_all_dir: Entity<InputState>,
+    pub port: Entity<InputState>,
+    /// The engine whose choices the selects list.
+    engine: Engine,
+}
+
+impl Fields {
+    pub fn new(
+        config: &Config,
+        packs: &[Pack],
+        window: &mut Window,
+        cx: &mut Context<Launcher>,
+    ) -> (Self, Vec<Subscription>) {
+        let engine = config.preset().engine;
+        let mut subs = Vec::new();
+        let mut form = Form {
+            engine,
+            subs: &mut subs,
+            window,
+            cx,
+        };
+        let fields = Self {
+            model: form.model(packs),
+            name: form.text(|c, s| {
+                c.with_preset(|p| Preset {
+                    name: s.into(),
+                    ..p
+                })
+            }),
+            context: form.choice(|p, context: ContextSize| Preset { context, ..p }),
+            kv: form.choice(|p, kv: Kv| Preset { kv, ..p }),
+            drafter: form.choice(|p, drafter: Drafter| Preset { drafter, ..p }),
+            ngram_table: form.choice(|p, ngram_table: NgramTable| Preset { ngram_table, ..p }),
+            idle_unload: form.choice(|p, idle_unload_secs: IdleUnload| Preset {
+                idle_unload_secs,
+                ..p
+            }),
+            vision: form.choice(|p, vision: Vision| Preset { vision, ..p }),
+            ram_cap: form.number(|c, n| {
+                let ram_cap_gib = (1..=1024).contains(&n).then_some(n)?;
+                Some(c.with_preset(|p| Preset { ram_cap_gib, ..p }))
+            }),
+            parallel: form.number(|c, n| {
+                let parallel = (1..=64).contains(&n).then_some(n)?;
+                Some(c.with_preset(|p| Preset { parallel, ..p }))
+            }),
+            basalt_dir: form.text(|c, s| Config {
+                basalt_dir: s.trim().into(),
+                ..c
+            }),
+            basalt_models_dir: form.text(|c, s| Config {
+                basalt_models_dir: s.trim().into(),
+                ..c
+            }),
+            ninfer_dir: form.text(|c, s| Config {
+                ninfer_dir: s.trim().into(),
+                ..c
+            }),
+            ninfer_all_dir: form.text(|c, s| Config {
+                ninfer_all_dir: s.trim().into(),
+                ..c
+            }),
+            port: form.number(|c, n| {
+                let port = u16::try_from(n).ok().filter(|port| *port > 0)?;
+                Some(Config { port, ..c })
+            }),
+            engine,
+        };
+        (fields, subs)
+    }
+}
+
+/// Makes fields that change the settings whenever their value is usable.
+struct Form<'a, 'b> {
+    engine: Engine,
+    subs: &'a mut Vec<Subscription>,
+    window: &'a mut Window,
+    cx: &'a mut Context<'b, Launcher>,
+}
+
+impl Form<'_, '_> {
+    fn model(&mut self, packs: &[Pack]) -> Entity<Options> {
+        let state = self.select(pack_labels(packs));
+        let sub = self.cx.subscribe_in(
+            &state,
+            self.window,
+            |this, state, _: &SelectEvent<Vec<SharedString>>, window, cx| {
+                let ix = state.read(cx).selected_index(cx).map(|ix| ix.row);
+                let Some(pack) = ix.and_then(|ix| this.packs.get(ix)).cloned() else {
+                    return;
+                };
+                this.edit(cx, |p| p.with_model(pack.engine, pack.file));
+                this.sync(false, window, cx);
+            },
+        );
+        self.subs.push(sub);
+        state
+    }
+
+    fn select(&mut self, labels: Vec<SharedString>) -> Entity<Options> {
+        let window = &mut *self.window;
+        self.cx.new(|cx| SelectState::new(labels, None, window, cx))
+    }
+
+    fn choice<T: Choice>(
+        &mut self,
+        apply: impl Fn(Preset, T) -> Preset + 'static,
+    ) -> Entity<Options> {
+        let state = self.select(choice_labels::<T>(self.engine));
+        let sub = self.cx.subscribe_in(
+            &state,
+            self.window,
+            move |this, state, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                let ix = state.read(cx).selected_index(cx).map(|ix| ix.row);
+                let options = T::options(this.fields.engine);
+                if let Some(choice) = ix.and_then(|ix| options.get(ix)) {
+                    this.edit(cx, |p| apply(p, *choice));
+                }
+            },
+        );
+        self.subs.push(sub);
+        state
+    }
+
+    fn text(&mut self, apply: impl Fn(Config, &str) -> Config + 'static) -> Entity<InputState> {
+        let window = &mut *self.window;
+        let state = self.cx.new(|cx| InputState::new(window, cx));
+        self.on_text(&state, move |config, s| Some(apply(config, s)));
+        state
+    }
+
+    fn number(
+        &mut self,
+        apply: impl Fn(Config, u32) -> Option<Config> + 'static,
+    ) -> Entity<InputState> {
+        let window = &mut *self.window;
+        let state = self.cx.new(|cx| {
+            InputState::new(window, cx)
+                .validate(|s, _| s.is_empty() || s.parse::<u32>().is_ok())
+                .step(1.0)
+        });
+        self.on_text(&state, move |config, s| apply(config, s.parse().ok()?));
+        state
+    }
+
+    fn on_text(
+        &mut self,
+        state: &Entity<InputState>,
+        apply: impl Fn(Config, &str) -> Option<Config> + 'static,
+    ) {
+        let sub = self.cx.subscribe_in(
+            state,
+            self.window,
+            move |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let text = state.read(cx).value().to_string();
+                    if let Some(config) = apply(this.config.clone(), &text) {
+                        this.set_config(config, cx);
+                    }
+                }
+                // Text that was not usable goes back to the setting in use.
+                InputEvent::Blur => {
+                    this.rescan(window, cx);
+                    this.sync(false, window, cx);
+                }
+                _ => {}
+            },
+        );
+        self.subs.push(sub);
+    }
+}
+
+impl Launcher {
+    /// List the models again, after a change to the packs.
+    pub(super) fn relist_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let labels = pack_labels(&self.packs);
+        self.fields
+            .model
+            .update(cx, |s, cx| s.set_items(labels, window, cx));
+        self.sync(false, window, cx);
+    }
+
+    /// Push the settings into the form. With `force` every field is rewritten
+    /// (another preset was selected); otherwise only those that differ, so
+    /// typing "08" is not clobbered by the stored 8.
+    pub(super) fn sync(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (f, c) = (&mut self.fields, &self.config);
+        let p = c.preset();
+        if f.engine != p.engine {
+            f.engine = p.engine;
+            relist::<ContextSize>(&f.context, p.engine, window, cx);
+            relist::<Kv>(&f.kv, p.engine, window, cx);
+            relist::<Drafter>(&f.drafter, p.engine, window, cx);
+        }
+        set_text(&f.name, &p.name, force, window, cx);
+        set_number(&f.ram_cap, p.ram_cap_gib, force, window, cx);
+        set_number(&f.parallel, p.parallel, force, window, cx);
+        for (field, dir) in [
+            (&f.basalt_dir, &c.basalt_dir),
+            (&f.basalt_models_dir, &c.basalt_models_dir),
+            (&f.ninfer_dir, &c.ninfer_dir),
+            (&f.ninfer_all_dir, &c.ninfer_all_dir),
+        ] {
+            set_text(field, &dir.to_string_lossy(), force, window, cx);
+        }
+        set_number(&f.port, c.port.into(), force, window, cx);
+        let model_ix = self
+            .packs
+            .iter()
+            .position(|pack| pack.engine == p.engine && pack.file == p.model);
+        set_index(&f.model, model_ix, window, cx);
+        set_choice(&f.context, p.engine, p.context, window, cx);
+        set_choice(&f.kv, p.engine, p.kv, window, cx);
+        set_choice(&f.drafter, p.engine, p.drafter, window, cx);
+        set_choice(&f.ngram_table, p.engine, p.ngram_table, window, cx);
+        set_choice(&f.idle_unload, p.engine, p.idle_unload_secs, window, cx);
+        set_choice(&f.vision, p.engine, p.vision, window, cx);
+    }
+}
+
+fn pack_labels(packs: &[Pack]) -> Vec<SharedString> {
+    packs
+        .iter()
+        .map(|p| format!("{} · {}", packs::name(&p.file), p.engine.name()).into())
+        .collect()
+}
+
+fn choice_labels<T: Choice>(engine: Engine) -> Vec<SharedString> {
+    T::options(engine)
+        .iter()
+        .map(|c| c.label().into())
+        .collect()
+}
+
+fn relist<T: Choice>(state: &Entity<Options>, engine: Engine, window: &mut Window, cx: &mut App) {
+    state.update(cx, |s, cx| {
+        s.set_items(choice_labels::<T>(engine), window, cx)
+    });
+}
+
+fn set_text(
+    state: &Entity<InputState>,
+    value: &str,
+    force: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if force || state.read(cx).value().trim() != value.trim() {
+        state.update(cx, |s, cx| s.set_value(value.to_string(), window, cx));
+    }
+}
+
+fn set_number(
+    state: &Entity<InputState>,
+    value: u32,
+    force: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let current = state.read(cx).value().parse::<u32>().ok();
+    if force || current != Some(value) {
+        state.update(cx, |s, cx| s.set_value(value.to_string(), window, cx));
+    }
+}
+
+fn set_choice<T: Choice>(
+    state: &Entity<Options>,
+    engine: Engine,
+    value: T,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ix = T::options(engine).iter().position(|c| *c == value);
+    set_index(state, ix, window, cx);
+}
+
+fn set_index(state: &Entity<Options>, ix: Option<usize>, window: &mut Window, cx: &mut App) {
+    if state.read(cx).selected_index(cx).map(|ix| ix.row) != ix {
+        state.update(cx, |s, cx| {
+            s.set_selected_index(ix.map(IndexPath::new), window, cx)
+        });
+    }
+}

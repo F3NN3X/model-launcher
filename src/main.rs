@@ -1,0 +1,57 @@
+//! Model Launcher: pick a preset and run a local model.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod apps;
+mod config;
+mod engine;
+mod files;
+mod hub;
+mod instance;
+mod jobs;
+mod launch;
+mod monitor;
+mod packs;
+mod preset;
+mod process;
+mod server;
+mod startup;
+mod system;
+mod transfer;
+mod tray;
+mod ui;
+mod view;
+
+use gpui_kit::{App, QuitMode};
+use instance::Wish;
+
+/// Start the selected preset right away, also in a copy that already runs.
+const START: &str = "--start";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == process::INTERRUPT) {
+        let number = |ix: usize| args.get(ix).and_then(|arg| arg.parse().ok());
+        std::process::exit(number(1).map_or(2, |pid| {
+            process::send_interrupt(pid, number(2).unwrap_or(1))
+        }));
+    }
+    let asked = |flag: &str| args.iter().any(|arg| arg == flag);
+    let (start, hidden) = (asked(START), asked(startup::HIDDEN));
+    if !instance::claim() {
+        instance::ask_first(if start { Wish::Start } else { Wish::Show });
+        return;
+    }
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        // It lives in the tray while the window is closed.
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            // Windows shows notifications only for an app it can name.
+            cx.set_app_identity("F3NN3X.ModelLauncher", tray::APP_NAME);
+            ui::apply_theme(cx);
+            view::open(view::Opening { start, hidden }, cx);
+        });
+}

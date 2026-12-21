@@ -1,0 +1,61 @@
+[package]
+name = "model-launcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[features]
+# Lets a script click through and screenshot a debug build; see README.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+# Re-exports the gpui it pins, the styled components and the icons, so nothing
+# here names gpui itself. gpui is 0.x and may change in any kit minor release.
+gpui-kit = "~1.1"
+anyhow = "1"
+async-channel = "2"
+dirs = "6"
+jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
+nvml-wrapper = "0.13"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+# preserve_order: entries written into other apps' settings keep a sensible order.
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "1"
+# no libappindicator: it is only for Linux.
+tray-icon = { version = "0.28", default-features = false }
+sha2 = "0.11"
+# native-tls: Windows' own TLS, so nothing in C is built.
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.101"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+winresource = "0.1"
+
+# Checking a 30 GB download takes many minutes without.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = "symbols"

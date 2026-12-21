@@ -1,0 +1,454 @@
+//! The one server this app runs: its status, its log and its lifecycle.
+
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{
+    AppContext as _, Context, FollowMode, ListAlignment, ListState, SharedString, Task, px,
+};
+use serde::Deserialize;
+
+use crate::{
+    engine::Engine,
+    launch::Launch,
+    process::{Event, Process},
+};
+
+/// ninfer logs its speed every five seconds while it answers.
+const SPEED_LIFE: Duration = Duration::from_secs(6);
+const LOG_LINES: usize = 5_000;
+const POLL: Duration = Duration::from_secs(1);
+/// Closing the engine takes a few seconds; after this it is ended by force.
+const STOP_LIMIT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Stopped,
+    /// Loading the model, with the percentage if the engine reports one.
+    Starting(Option<f32>),
+    Ready,
+    /// Up, with the model unloaded until the next request.
+    Asleep,
+    Stopping,
+    /// It could not start, or ended by itself.
+    Failed(SharedString),
+}
+
+/// What to do once the running server is gone.
+enum Then {
+    Nothing,
+    Start(Launch),
+    Quit,
+}
+
+struct Running {
+    launch: Launch,
+    process: Process,
+    then: Then,
+    _health: Task<()>,
+    _stop_limit: Option<Task<()>>,
+}
+
+pub struct Server {
+    status: Status,
+    running: Option<Running>,
+    /// Tokens written per second, and when that was measured.
+    speed: Option<(f32, Instant)>,
+    log: VecDeque<SharedString>,
+    /// The log's scroll position; it follows the end until scrolled up.
+    log_list: ListState,
+}
+
+impl Server {
+    pub fn new() -> Self {
+        let log_list = ListState::new(0, ListAlignment::Top, px(200.));
+        log_list.set_follow_mode(FollowMode::Tail);
+        Self {
+            status: Status::Stopped,
+            running: None,
+            speed: None,
+            log: VecDeque::new(),
+            log_list,
+        }
+    }
+
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// The state in a few words, such as "Running Shockem".
+    pub fn headline(&self) -> String {
+        let name = self.launch().map_or("", |launch| launch.preset.as_str());
+        match &self.status {
+            Status::Stopped => "Stopped".into(),
+            Status::Starting(_) => format!("Starting {name}"),
+            Status::Ready => format!("Running {name}"),
+            Status::Asleep => format!("{name} is unloaded"),
+            Status::Stopping => format!("Stopping {name}"),
+            Status::Failed(_) => "Not running".into(),
+        }
+    }
+
+    /// The command of the running server.
+    pub fn launch(&self) -> Option<&Launch> {
+        self.running.as_ref().map(|r| &r.launch)
+    }
+
+    /// Tokens written per second, while it answers.
+    pub fn speed(&self) -> Option<f32> {
+        self.speed.map(|(speed, _)| speed)
+    }
+
+    pub fn log(&self) -> &VecDeque<SharedString> {
+        &self.log
+    }
+
+    pub fn log_list(&self) -> &ListState {
+        &self.log_list
+    }
+
+    /// Show why a start was refused.
+    pub fn refuse(&mut self, why: String, cx: &mut Context<Self>) {
+        self.status = Status::Failed(why.into());
+        cx.notify();
+    }
+
+    pub fn start(&mut self, launch: Launch, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        let name = launch.engine.name();
+        self.clear_log();
+        self.push_line(launch.command_line());
+        let (events, received) = async_channel::unbounded();
+        let process = match Process::spawn(&launch, events) {
+            Ok(process) => process,
+            Err(err) => return self.refuse(format!("{name} could not be started: {err}"), cx),
+        };
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = received.recv().await {
+                // Loading prints many lines at once: draw them together.
+                let mut events = vec![event];
+                while let Ok(more) = received.try_recv() {
+                    events.push(more);
+                }
+                let handled = this.update(cx, |this, cx| {
+                    for event in events {
+                        this.on_event(event, cx);
+                    }
+                    cx.notify();
+                });
+                if handled.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        self.status = Status::Starting(None);
+        self.running = Some(Running {
+            _health: watch_health(launch.url(), launch.engine, cx),
+            launch,
+            process,
+            then: Then::Nothing,
+            _stop_limit: None,
+        });
+        cx.notify();
+    }
+
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.stop_then(Then::Nothing, cx);
+    }
+
+    /// Stop the running server and start `launch` in its place.
+    pub fn restart(&mut self, launch: Launch, cx: &mut Context<Self>) {
+        self.stop_then(Then::Start(launch), cx);
+    }
+
+    pub fn stop_and_quit(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_none() {
+            return cx.quit();
+        }
+        self.stop_then(Then::Quit, cx);
+    }
+
+    fn stop_then(&mut self, then: Then, cx: &mut Context<Self>) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        running.then = then;
+        cx.notify();
+        if self.status == Status::Stopping {
+            return;
+        }
+        let loading = matches!(self.status, Status::Starting(_));
+        self.status = Status::Stopping;
+        // Basalt finishes loading before it notices Ctrl+C (18 s measured), and
+        // no engine has work to save yet.
+        if loading {
+            running.process.kill();
+            return;
+        }
+        if let Err(err) = running.process.interrupt() {
+            running.process.kill();
+            self.push_line(format!("[launcher] ended by force: {err}"));
+            return;
+        }
+        // Dropped with `running`, so it never reaches a later server.
+        running._stop_limit = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STOP_LIMIT).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(running) = &this.running {
+                    running.process.kill();
+                    this.push_line("[launcher] did not stop in time; ended by force".into());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Line(line) => {
+                if let Some(speed) = ninfer_speed(&line) {
+                    self.speed = Some((speed, Instant::now()));
+                }
+                self.push_line(line);
+            }
+            Event::Exited(code) => self.on_exit(code, cx),
+        }
+    }
+
+    fn on_exit(&mut self, code: Option<i32>, cx: &mut Context<Self>) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        self.speed = None;
+        let asked = self.status == Status::Stopping;
+        self.status = if asked {
+            Status::Stopped
+        } else {
+            Status::Failed(self.exit_reason(running.launch.engine, code).into())
+        };
+        match running.then {
+            Then::Nothing => {}
+            Then::Start(launch) => self.start(launch, cx),
+            Then::Quit => cx.quit(),
+        }
+    }
+
+    /// The engine's own last error if it printed one, else the exit code.
+    fn exit_reason(&self, engine: Engine, code: Option<i32>) -> String {
+        let name = engine.name();
+        let error = self.log.iter().rev().find_map(|line| {
+            let (_, error) = line
+                .split_once("error: ")
+                .or_else(|| line.split_once(" FATAL "))
+                .or_else(|| line.split_once(" ERROR "))?;
+            Some(error.trim()).filter(|error| !error.is_empty())
+        });
+        match (error, code) {
+            (Some(error), _) => format!("{name} stopped: {error}"),
+            (_, Some(code)) => format!("{name} stopped by itself (exit code {code})"),
+            (_, None) => format!("{name} stopped by itself"),
+        }
+    }
+
+    fn on_health(&mut self, health: Option<Health>, cx: &mut Context<Self>) {
+        let before = (self.status.clone(), self.speed());
+        if let Some(speed) = health.as_ref().and_then(|h| h.speed) {
+            self.speed = Some((speed, Instant::now()));
+        } else if self.speed.is_some_and(|(_, at)| {
+            health.as_ref().is_some_and(|h| h.has_speed) || at.elapsed() > SPEED_LIFE
+        }) {
+            self.speed = None;
+        }
+        if let Some(health) = health {
+            self.status = next_status(&self.status, &health);
+        }
+        if before != (self.status.clone(), self.speed()) {
+            cx.notify();
+        }
+    }
+
+    fn clear_log(&mut self) {
+        self.log.clear();
+        self.log_list.reset(0);
+        self.log_list.set_follow_mode(FollowMode::Tail);
+    }
+
+    fn push_line(&mut self, line: String) {
+        if self.log.len() == LOG_LINES {
+            self.log.pop_front();
+            self.log_list.splice(0..1, 0);
+        }
+        let end = self.log.len();
+        self.log.push_back(line.into());
+        self.log_list.splice(end..end, 1);
+    }
+}
+
+/// Where a server that answered with `health` stands.
+fn next_status(status: &Status, health: &Health) -> Status {
+    match status {
+        // Basalt answers before the model is in.
+        Status::Starting(_) | Status::Ready | Status::Asleep if health.loaded => Status::Ready,
+        Status::Starting(_) => Status::Starting(health.percent),
+        // It was unloaded, and the next request loads it again.
+        Status::Ready | Status::Asleep if health.loading => Status::Starting(health.percent),
+        Status::Ready | Status::Asleep => Status::Asleep,
+        Status::Stopped | Status::Stopping | Status::Failed(_) => status.clone(),
+    }
+}
+
+/// The parts used of a `GET /health` answer. ninfer only answers once the model
+/// is in, and says nothing about it.
+#[derive(Debug, PartialEq, Deserialize)]
+struct Health {
+    #[serde(default = "yes")]
+    loaded: bool,
+    #[serde(default)]
+    loading: bool,
+    percent: Option<f32>,
+    /// Tokens per second now, from Basalt's `GET /metrics`.
+    #[serde(skip)]
+    speed: Option<f32>,
+    /// Whether `speed` was asked for, so that `None` means idle.
+    #[serde(skip)]
+    has_speed: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Basalt's speed, while it writes.
+fn basalt_speed(metrics: &str) -> Option<f32> {
+    let metrics: serde_json::Value = serde_json::from_str(metrics).ok()?;
+    let live = &metrics["live"];
+    (live["state"] == "generating")
+        .then(|| live["tok_s"].as_f64())?
+        .map(|speed| speed as f32)
+}
+
+/// The speed in ninfer's `throughput | 5.0s | decode 150.5 tok/s (754 tok) | …`.
+fn ninfer_speed(line: &str) -> Option<f32> {
+    let (_, rates) = line.split_once(" throughput | ")?;
+    let (_, decode) = rates.split_once("decode ")?;
+    decode.split_once(" tok/s")?.0.replace(',', "").parse().ok()
+}
+
+fn ask_health(agent: &ureq::Agent, url: &str, engine: Engine) -> Option<Health> {
+    let get = |path: &str| {
+        let mut answer = agent.get(format!("{url}{path}")).call().ok()?;
+        answer.body_mut().read_to_string().ok()
+    };
+    let health: Health = serde_json::from_str(&get("/health")?).ok()?;
+    if engine != Engine::Basalt || !health.loaded {
+        return Some(health);
+    }
+    Some(Health {
+        speed: get("/metrics").as_deref().and_then(basalt_speed),
+        has_speed: true,
+        ..health
+    })
+}
+
+fn watch_health(url: String, engine: Engine, cx: &mut Context<Server>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(3)))
+            .build()
+            .into();
+        loop {
+            cx.background_executor().timer(POLL).await;
+            let (agent, url) = (agent.clone(), url.clone());
+            let health = cx
+                .background_spawn(async move { ask_health(&agent, &url, engine) })
+                .await;
+            if this
+                .update(cx, |this, cx| this.on_health(health, cx))
+                .is_err()
+            {
+                return;
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn health(json: &str) -> Health {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_basalt_server_loads_sleeps_and_wakes() {
+        let loading = health(r#"{"loaded":false,"loading":true,"percent":42,"swap":null}"#);
+        let loaded = health(r#"{"loaded":true,"loading":false,"percent":null}"#);
+        let unloaded = health(r#"{"loaded":false,"loading":false,"percent":null}"#);
+
+        let starting = next_status(&Status::Starting(None), &loading);
+        assert_eq!(starting, Status::Starting(Some(42.)));
+        // not asleep before it was ever ready.
+        let early = next_status(&Status::Starting(None), &unloaded);
+        assert_eq!(early, Status::Starting(None));
+        let ready = next_status(&starting, &loaded);
+        assert_eq!(ready, Status::Ready);
+        let asleep = next_status(&ready, &unloaded);
+        assert_eq!(asleep, Status::Asleep);
+        assert_eq!(next_status(&asleep, &unloaded), Status::Asleep);
+        assert_eq!(next_status(&asleep, &loading), Status::Starting(Some(42.)));
+        assert_eq!(next_status(&Status::Stopping, &loaded), Status::Stopping);
+    }
+
+    #[test]
+    fn ninfer_is_ready_once_it_answers() {
+        let answer = health(r#"{"status":"ok"}"#);
+        assert_eq!(next_status(&Status::Starting(None), &answer), Status::Ready);
+    }
+
+    #[test]
+    fn speed_is_read_from_both_engines() {
+        let line = "2026-12-21 23:27:43.037  INFO  throughput | 5.0s | prefill 12.8 tok/s (64 tok) | decode 1,130.8 tok/s (654 tok) | running 1";
+        assert_eq!(ninfer_speed(line), Some(1130.8));
+        assert_eq!(ninfer_speed("req#1 done | decode 140.4 tok/s"), None);
+        let busy = r#"{"live":{"state":"generating","tok_s":713.0}}"#;
+        assert_eq!(basalt_speed(busy), Some(713.));
+        let idle = r#"{"live":{"state":"idle","tok_s":713.0}}"#;
+        assert_eq!(basalt_speed(idle), None);
+    }
+
+    #[test]
+    fn a_failure_quotes_the_engines_error() {
+        let mut server = Server::new();
+        let reason = |server: &Server, engine| server.exit_reason(engine, Some(2));
+        assert!(reason(&server, Engine::Basalt).contains("exit code 2"));
+        server.push_line("[server] error: not enough VRAM".into());
+        server.push_line("[server] stopped".into());
+        assert_eq!(
+            reason(&server, Engine::Basalt),
+            "Basalt stopped: not enough VRAM"
+        );
+        server.push_line("2026-12-21 23:27:43.037  ERROR startup failed".into());
+        server.push_line("2026-12-21 23:27:43.137  FATAL out of memory".into());
+        assert_eq!(
+            reason(&server, Engine::Ninfer),
+            "ninfer stopped: out of memory"
+        );
+    }
+
+    #[test]
+    fn the_log_keeps_the_newest_lines() {
+        let mut server = Server::new();
+        for n in 0..LOG_LINES + 2 {
+            server.push_line(n.to_string());
+        }
+        assert_eq!(server.log.len(), LOG_LINES);
+        assert_eq!(server.log[0], "2");
+        assert_eq!(server.log_list.item_count(), LOG_LINES);
+    }
+}
