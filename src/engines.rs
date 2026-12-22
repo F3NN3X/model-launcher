@@ -62,6 +62,7 @@ impl Asset {
         Ok(Wanted {
             repo: "github.com".into(),
             sha256: sha256.into(),
+            replaces: false,
             path: self.browser_download_url,
             file: self.name,
             bytes: self.size,
@@ -347,6 +348,18 @@ pub fn version_of(engine: Engine, dir: &Path) -> Option<String> {
     };
     let version = version.trim().trim_start_matches('v');
     (!version.is_empty()).then(|| version.to_string())
+}
+
+/// Whether NVIDIA's CUDA 13 toolkit is here, whose cuBLAS Basalt needs.
+pub fn has_cublas() -> bool {
+    std::env::vars_os()
+        .filter(|(name, _)| name.to_string_lossy().starts_with("CUDA_PATH"))
+        .any(|(_, dir)| {
+            let bin = PathBuf::from(dir).join("bin");
+            [bin.join("x64"), bin]
+                .iter()
+                .any(|dir| dir.join("cublas64_13.dll").is_file())
+        })
 }
 
 /// One thing Basalt needs, and whether this PC has it.

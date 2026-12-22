@@ -29,7 +29,13 @@ impl Launcher {
         let (dot, detail) = match &status {
             Status::Stopped => (
                 ui::dot(ui::color::text_muted(), false),
-                format!("Start runs “{}”", selected.preset),
+                match self.on_demand.waits() {
+                    true => format!(
+                        "Starts “{}” when an app asks for the model",
+                        self.config.on_demand_preset().name
+                    ),
+                    false => format!("Start runs “{}”", selected.preset),
+                },
             ),
             Status::Starting(percent) => (
                 ui::dot(ui::color::accent(), true),
@@ -41,7 +47,7 @@ impl Launcher {
                 ui::dot(ui::color::positive(), true),
                 running
                     .as_ref()
-                    .map(|r| format!("{}/v1", r.url()))
+                    .map(|r| format!("{}/v1", r.public_url()))
                     .unwrap_or_default(),
             ),
             Status::Asleep => (
@@ -171,13 +177,13 @@ impl Launcher {
                         .icon(Icon::new(IconName::Play).size(px(16.)))
                         .primary()
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.start(window, cx);
+                            this.start_or_ask(window, cx);
                         })),
                 )
                 .into_any_element();
         };
         let stopping = *status == Status::Stopping;
-        let url = running.url();
+        let url = running.public_url();
         actions
             .when(matches!(status, Status::Ready | Status::Asleep), |el| {
                 el.child(
@@ -197,7 +203,7 @@ impl Launcher {
                         })
                         .primary()
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.start(window, cx);
+                            this.start_or_ask(window, cx);
                         })),
                 )
             })
@@ -207,9 +213,7 @@ impl Launcher {
                     .icon(Icon::new(IconName::Square).size(px(14.)))
                     .outline()
                     .disabled(stopping)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.server.update(cx, |server, cx| server.stop(cx))
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_by_hand(cx))),
             )
             .into_any_element()
     }

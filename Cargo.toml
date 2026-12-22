@@ -1,6 +1,6 @@
 [package]
 name = "model-launcher"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -19,6 +19,8 @@ async-channel = "2"
 dirs = "6"
 jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
 nvml-wrapper = "0.13"
+# no dependencies of its own.
+qrcodegen = "1.8"
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 # preserve_order: entries written into other apps' settings keep a sensible order.

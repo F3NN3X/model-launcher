@@ -9,7 +9,7 @@ use std::{
 
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariant},
+    button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,
     input::Input,
     notification::Notification,
@@ -24,6 +24,7 @@ use gpui_kit::{
 use super::{Launcher, Page, background::notify};
 use crate::{
     engine::Engine,
+    fit,
     jobs::{Finished, Job, Jobs, State, Work, gib},
     packs::{self, Pack},
     preset::Preset,
@@ -59,7 +60,7 @@ impl Launcher {
     }
 
     /// The one folder for all models, and moving them there.
-    fn folder_section(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn folder_section(&self, cx: &Context<Self>) -> Div {
         let input = &self.fields.models_folder;
         let about = match &self.config.models_folder {
             Some(_) => "With a subfolder for each engine. Leave it empty to not use one",
@@ -157,12 +158,64 @@ impl Launcher {
 
     /// The downloads and moves under way, if there are any.
     pub(super) fn jobs_section(&self, cx: &Context<Self>) -> Option<Div> {
-        let jobs = self.jobs.read(cx).all();
-        if jobs.is_empty() {
+        let jobs = self.jobs.read(cx);
+        let rows: Vec<_> = jobs
+            .all()
+            .iter()
+            .map(|job| job_row(job, jobs.is_behind(job.id), cx))
+            .collect();
+        let fresh = self.fresh_rows(cx);
+        if rows.is_empty() && fresh.is_empty() {
             return None;
         }
-        let rows: Vec<_> = jobs.iter().map(|job| job_row(job, cx)).collect();
-        Some(ui::section("In progress", None, ui::card(rows)))
+        let part = |title, rows: Vec<AnyElement>| {
+            (!rows.is_empty()).then(|| ui::section(title, None, ui::card(rows)))
+        };
+        Some(
+            v_flex()
+                .gap(px(24.))
+                .children(part("In progress", rows))
+                .children(part("Ready to use", fresh)),
+        )
+    }
+
+    /// The models that were just downloaded and have no preset yet.
+    fn fresh_rows(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let runs = self.server.read(cx).launch().is_some();
+        let packs = self.packs.iter().enumerate();
+        packs
+            .filter(|(_, pack)| self.fresh.contains(&(pack.engine, pack.file.clone())))
+            .map(|(ix, pack)| {
+                let name = packs::name(&pack.file).to_string();
+                let button = |id: &'static str, label: &'static str, start: bool| {
+                    let pack = pack.clone();
+                    Button::new((id, ix))
+                        .label(label)
+                        .accessibility_label(format!("{label} for {name}"))
+                        .small()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.add_preset_for(&pack, window, cx);
+                            if start {
+                                this.start_or_ask(window, cx);
+                            }
+                        }))
+                };
+                let start = if runs {
+                    "Create preset and switch"
+                } else {
+                    "Create preset and start"
+                };
+                let buttons = h_flex()
+                    .gap(px(8.))
+                    .child(button("fresh-preset", "Create preset", false).outline())
+                    .child(button("fresh-start", start, true).primary());
+                ui::row(
+                    name.clone(),
+                    Some("Downloaded, with no preset yet".into()),
+                    buttons,
+                )
+            })
+            .collect()
     }
 
     fn engine_section(&self, engine: Engine, cx: &Context<Self>) -> Div {
@@ -222,12 +275,7 @@ impl Launcher {
             about.push("needs an n-gram table to run".into());
         }
 
-        let newer = self
-            .model_updates
-            .has_newer(pack)
-            .then(|| self.model_updates.origins.of(pack))
-            .flatten()
-            .map(|origin| origin.wanted.repo.clone());
+        let newer = self.model_updates.update_of(pack);
         if newer.is_some() {
             about.push("a newer version is on Hugging Face".into());
         }
@@ -248,10 +296,14 @@ impl Launcher {
                     move |this, _, window, cx| this.find_in_hub(engine, "ngram", window, cx),
                 ))
             }))
-            .children(newer.map(|repo| {
-                button("newer-model", "Newer version").on_click(cx.listener(
-                    move |this, _, window, cx| this.find_in_hub(engine, repo.clone(), window, cx),
-                ))
+            .children(newer.map(|wanted| {
+                let dir = pack.dir.clone();
+                let loads = self.jobs.read(cx).download_of(&wanted).is_some();
+                button("newer-model", "Update")
+                    .disabled(busy || loads)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.download_into(engine, dir.clone(), wanted.clone(), cx)
+                    }))
             }))
             .children((!pack.is_table()).then(|| {
                 let pack = pack.clone();
@@ -280,12 +332,28 @@ impl Launcher {
             .filter(|p| p.engine == pack.engine && p.model == pack.file)
     }
 
-    fn add_preset_for(&mut self, pack: &Pack, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn add_preset_for(
+        &mut self,
+        pack: &Pack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let preset = Preset {
             name: packs::name(&pack.file).into(),
             ..Preset::default().with_model(pack.engine, pack.file.clone())
         };
-        self.replace_presets(self.config.clone().with_added(preset), window, cx);
+        let preset = match self.pc(cx).flatten() {
+            Some(pc) => fit::fitted(&preset, pack.bytes, pc),
+            None => preset,
+        };
+        self.fresh.retain(|(_, file)| *file != pack.file);
+        // The one that a new user starts with has no model, and is only in the way.
+        let config = self.config.clone();
+        let config = match &config.presets[..] {
+            [only] if only.model.is_empty() => config.with_preset(|_| preset),
+            _ => config.with_added(preset),
+        };
+        self.replace_presets(config, window, cx);
     }
 
     /// Say so if the running server has the file open.
@@ -354,7 +422,7 @@ impl Launcher {
 
     /// Ask before deleting something, with the presets that go too.
     #[allow(clippy::too_many_arguments)]
-    fn confirm(
+    pub(super) fn confirm(
         &self,
         title: String,
         about: String,
@@ -532,7 +600,13 @@ impl Launcher {
             Work::Install { version, .. } => {
                 self.on_engine_installed(done.engine, version, window, cx)
             }
-            Work::Download(wanted) => self.on_model_downloaded(done.engine, wanted.clone(), cx),
+            Work::Download(wanted) => {
+                self.on_model_downloaded(done.engine, wanted.clone(), cx);
+                let used = |p: &Preset| p.engine == done.engine && p.model == done.file;
+                if !packs::is_table(&done.file) && !self.config.presets.iter().any(used) {
+                    self.fresh.push((done.engine, done.file.clone()));
+                }
+            }
             Work::Move(_) => {}
         }
         let name = work_name(&done.work, &done.file);
@@ -562,7 +636,7 @@ fn preset_row(preset: &Preset) -> AnyElement {
     )
 }
 
-fn job_row(job: &Job, cx: &Context<Launcher>) -> AnyElement {
+fn job_row(job: &Job, is_behind: bool, cx: &Context<Launcher>) -> AnyElement {
     let id = job.id;
     let is_move = matches!(job.work, Work::Move(_));
     let name = work_name(&job.work, &job.file).to_string();
@@ -574,7 +648,19 @@ fn job_row(job: &Job, cx: &Context<Launcher>) -> AnyElement {
             .small()
     };
     let stop = if is_move { "Cancel" } else { "Pause" };
-    let buttons = if job.state == State::Waiting {
+    let is_download = matches!(job.work, Work::Download(_));
+    let buttons = if job.state == State::Waiting && is_download {
+        let first = is_behind.then(|| {
+            button("first-job", "Load next").on_click(cx.listener(move |this, _, _, cx| {
+                this.jobs.update(cx, |jobs, cx| jobs.put_first(id, cx))
+            }))
+        });
+        let pause =
+            button("stop-job", stop).on_click(cx.listener(move |this, _, _, cx| {
+                this.jobs.update(cx, |jobs, cx| jobs.stop(id, cx))
+            }));
+        first.into_iter().chain([pause]).collect()
+    } else if job.state == State::Waiting {
         vec![
             button("drop-job", "Cancel").on_click(cx.listener(move |this, _, _, cx| {
                 // Only a download leaves files that could fail to be deleted.
@@ -637,7 +723,7 @@ fn progress_text(job: &Job) -> String {
     let amount = format!("{} of {}", gib(job.done()), gib(job.bytes));
     match &job.state {
         State::Failed(why) => why.clone(),
-        State::Waiting => format!("Waiting to move · {}", gib(job.bytes)),
+        State::Waiting => format!("Waiting for its turn · {}", gib(job.bytes)),
         State::Paused => format!("Paused · {amount}"),
         State::Stopping => format!("Stopping · {amount}"),
         State::Running if job.is_setting_up() => "Unpacking and setting up".into(),

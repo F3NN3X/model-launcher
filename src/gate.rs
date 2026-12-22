@@ -4,23 +4,20 @@
 //! nothing else, such as an engine's page or its controls.
 
 use std::{
-    io::{self, ErrorKind, Read as _, Write as _},
-    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    io::{self, Write as _},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
 };
 
-use crate::files;
+use crate::{
+    files,
+    relay::{self, Counted, PATIENCE, TICK, refuse},
+};
 
-/// How soon a closed gate is noticed by the connections through it.
-const TICK: Duration = Duration::from_millis(500);
-/// For the engine to take a connection, and for a device to say what it wants.
-const PATIENCE: Duration = Duration::from_secs(10);
-const LARGEST_HEAD: usize = 32 << 10;
 const MOST_CONNECTIONS: usize = 64;
 
 /// Headers that are not passed on: the key, what the engine must not believe,
@@ -110,15 +107,6 @@ pub fn own_address() -> Option<IpAddr> {
     (!address.is_loopback() && !address.is_unspecified()).then_some(address)
 }
 
-/// Counts a connection for as long as it lives.
-struct Counted(Arc<AtomicUsize>);
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, SeqCst);
-    }
-}
-
 fn listen(listener: &TcpListener, way: &Way, closed: &Arc<AtomicBool>) {
     let open = Arc::new(AtomicUsize::new(0));
     for device in listener.incoming() {
@@ -130,17 +118,15 @@ fn listen(listener: &TcpListener, way: &Way, closed: &Arc<AtomicBool>) {
             thread::sleep(TICK);
             continue;
         };
-        let count = open.fetch_add(1, SeqCst);
-        let counted = Counted(open.clone());
-        if count >= MOST_CONNECTIONS {
-            let _ = device.set_write_timeout(Some(TICK));
+        let Some(counted) = Counted::new(&open, MOST_CONNECTIONS) else {
+            let _ = device.set_read_timeout(Some(TICK));
             refuse(
                 &mut device,
                 "503 Service Unavailable",
                 "Too many connections",
             );
             continue;
-        }
+        };
         let (way, closed) = (way.clone(), closed.clone());
         thread::spawn(move || {
             let _counted = counted;
@@ -154,7 +140,7 @@ fn serve(mut device: TcpStream, way: &Way, closed: &Arc<AtomicBool>) -> io::Resu
     device.set_read_timeout(Some(TICK))?;
     device.set_write_timeout(Some(PATIENCE * 6))?;
     let from = device.peer_addr()?.ip();
-    let Some((head, body)) = read_head(&mut device, closed)? else {
+    let Some((head, body)) = relay::read_head(&mut device, closed)? else {
         refuse(
             &mut device,
             "400 Bad Request",
@@ -175,67 +161,9 @@ fn serve(mut device: TcpStream, way: &Way, closed: &Arc<AtomicBool>) -> io::Resu
         return Ok(());
     };
     engine.set_read_timeout(Some(TICK))?;
-    engine.write_all(head.as_bytes())?;
-    engine.write_all(&body)?;
+    engine.write_all(&[head.as_bytes(), &body].concat())?;
 
-    let upload = {
-        let (device, engine, closed) = (device.try_clone()?, engine.try_clone()?, closed.clone());
-        thread::spawn(move || pass_on(device, engine, &closed))
-    };
-    pass_on(engine, device, closed);
-    let _ = upload.join();
-    Ok(())
-}
-
-/// Pass on what `from` sends until either side is done, and then end both: the
-/// engine stops writing an answer that nobody waits for.
-fn pass_on(mut from: TcpStream, mut to: TcpStream, closed: &AtomicBool) {
-    let mut buffer = vec![0; 64 << 10];
-    while !closed.load(SeqCst) {
-        match from.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => {
-                if to.write_all(&buffer[..read]).is_err() {
-                    break;
-                }
-            }
-            Err(err) if is_only_late(&err) => {}
-            Err(_) => break,
-        }
-    }
-    let _ = to.shutdown(Shutdown::Both);
-    let _ = from.shutdown(Shutdown::Both);
-}
-
-fn is_only_late(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-    )
-}
-
-/// The request up to its empty line, and what came after that; `None` if it
-/// does not come to one.
-fn read_head(device: &mut TcpStream, closed: &AtomicBool) -> io::Result<Option<(String, Vec<u8>)>> {
-    let started = Instant::now();
-    let mut bytes = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        match device.read(&mut buffer) {
-            Ok(0) => return Ok(None),
-            Ok(read) => bytes.extend_from_slice(&buffer[..read]),
-            Err(err) if is_only_late(&err) => {}
-            Err(err) => return Err(err),
-        }
-        if let Some(end) = bytes.windows(4).position(|four| four == b"\r\n\r\n") {
-            let body = bytes.split_off(end + 4);
-            bytes.truncate(end);
-            return Ok(String::from_utf8(bytes).ok().map(|head| (head, body)));
-        }
-        if bytes.len() > LARGEST_HEAD || started.elapsed() > PATIENCE || closed.load(SeqCst) {
-            return Ok(None);
-        }
-    }
+    relay::join(device, engine, closed, || {})
 }
 
 type Refusal = (&'static str, &'static str);
@@ -321,27 +249,9 @@ fn is_same(given: &str, key: &str) -> bool {
     !key.is_empty() && given.len() == key.len() && differ == 0
 }
 
-/// In the form that both OpenAI's and Anthropic's clients read.
-fn refuse(device: &mut TcpStream, status: &str, why: &str) {
-    let body = format!(r#"{{"type":"error","error":{{"type":"launcher","message":"{why}"}}}}"#);
-    let answer = format!(
-        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = device.write_all(answer.as_bytes());
-    let _ = device.shutdown(Shutdown::Write);
-    // Closing with something unread would throw the answer away.
-    let mut rest = [0; 4096];
-    for _ in 0..64 {
-        if !device.read(&mut rest).is_ok_and(|read| read > 0) {
-            break;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::{io::Read as _, sync::mpsc};
 
     use super::*;
 

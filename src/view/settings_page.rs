@@ -8,6 +8,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState, NumberInput},
     notification::Notification,
+    select::Select,
     switch::Switch,
     v_flex,
 };
@@ -16,7 +17,7 @@ use gpui_kit::{
     Styled as _, Window, div, px,
 };
 
-use super::Launcher;
+use super::{Launcher, form::Options};
 use crate::{config::Config, engine::Engine, packs::Pack, startup, ui};
 
 impl Launcher {
@@ -92,9 +93,35 @@ impl Launcher {
                 .w(px(140.))
                 .child(NumberInput::new(&f.port).accessibility_label("Port")),
         );
-        let server = ui::card(std::iter::once(port).chain(self.sharing_rows(cx)));
+        let server = ui::card(
+            std::iter::once(port)
+                .chain(self.on_demand_rows(cx))
+                .chain(self.sharing_rows(cx)),
+        );
+        let list = |state: &Entity<Options>, label: &'static str| {
+            div()
+                .w(px(180.))
+                .child(Select::new(state).accessibility_label(label))
+        };
+        let downloads = ui::card([
+            ui::row(
+                "Downloads at the same time",
+                Some("Others wait for their turn".into()),
+                list(&f.downloads_at_once, "Downloads at the same time"),
+            ),
+            ui::row(
+                "Speed limit",
+                Some("For all downloads together; 0 for none".into()),
+                div().w(px(180.)).child(
+                    NumberInput::new(&f.download_limit)
+                        .accessibility_label("Speed limit, MB/s")
+                        .suffix("MB/s"),
+                ),
+            ),
+        ]);
         let app = ui::card([
             self.app_version_row(cx),
+            ui::row("Look", None, list(&f.theme, "Look")),
             ui::row(
                 "Start with Windows",
                 Some("In the tray, without this window".into()),
@@ -124,6 +151,20 @@ impl Launcher {
                         this.set_config(config, cx);
                     })),
             ),
+            ui::row(
+                "Get started",
+                Some("The first steps: an engine, a model and a preset".into()),
+                Button::new("open-guide")
+                    .label("Open")
+                    .accessibility_label("Open the first steps")
+                    .outline()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_guide(cx))),
+            ),
+            ui::row(
+                "Report for a problem",
+                Some("Versions, card, preset and the end of the log, without keys or your name. Look it over before you post it".into()),
+                self.report_button("report-from-settings", cx),
+            ),
         ]);
         v_flex()
             .gap(px(24.))
@@ -134,6 +175,7 @@ impl Launcher {
             ))
             .child(ui::section("Engines", None, engines))
             .child(ui::section("Server", None, server))
+            .child(ui::section("Downloads", None, downloads))
             .child(ui::section("Hugging Face", None, self.token_card(cx)))
             .child(ui::section("Presets", None, self.preset_files_card(cx)))
             .child(ui::section("App", None, app))

@@ -16,10 +16,18 @@ use windows_sys::Win32::{
     Networking::WinSock::AF_INET,
     Storage::FileSystem::GetDiskFreeSpaceExW,
     System::{
-        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
 };
+
+/// Today's year, month and day where the user is.
+pub fn local_date() -> (i64, i64, i64) {
+    let mut now = Default::default();
+    // SAFETY: it only fills the struct.
+    unsafe { GetLocalTime(&mut now) };
+    (now.wYear.into(), now.wMonth.into(), now.wDay.into())
+}
 
 /// Physical memory not in use, in GiB.
 pub fn free_ram_gib() -> Option<f64> {

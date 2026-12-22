@@ -33,12 +33,21 @@ impl Choice for ContextSize {
                 Self(524_288),
                 Self(NATIVE_CONTEXT),
             ],
-            _ => &[Self(100_000), Self(160_000), Self(200_000), Self(262_000)],
+            _ => &[
+                Self(32_000),
+                Self(64_000),
+                Self(100_000),
+                Self(160_000),
+                Self(200_000),
+                Self(262_000),
+            ],
         }
     }
 
     fn label(self) -> &'static str {
         match self.0 {
+            32_000 => "32,000",
+            64_000 => "64,000",
             100_000 => "100,000",
             160_000 => "160,000",
             200_000 => "200,000",
@@ -52,6 +61,8 @@ impl Choice for ContextSize {
 
     fn about(self, _: Engine) -> &'static str {
         match self.0 {
+            32_000 => "Tokens. For chats; too short for coding tools",
+            64_000 => "Tokens. For chats and short coding sessions",
             100_000 => "Tokens. Leaves room for the bf16 KV cache",
             160_000 => "Tokens. Just enough for long Claude Code sessions",
             200_000 => "Tokens. Needs a compressed KV cache",

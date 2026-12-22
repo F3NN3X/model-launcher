@@ -1,12 +1,16 @@
 //! The setting that lets other devices use the model.
 
+use std::rc::Rc;
+
 use gpui_kit::component::{
     WindowExt as _, button::Button, clipboard::Clipboard, h_flex, notification::Notification,
-    switch::Switch,
+    switch::Switch, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Div, ParentElement as _, SharedString, Styled as _, Window, px,
+    AnyElement, Bounds, Context, Div, ParentElement as _, SharedString, Styled as _, Window,
+    canvas, fill, point, px, rgb, size,
 };
+use qrcodegen::{QrCode, QrCodeEcc};
 
 use super::Launcher;
 use crate::{
@@ -36,7 +40,11 @@ impl Launcher {
             self.sharing = Sharing::Off;
             return;
         }
-        let running = self.server.read(cx).launch().map(|launch| launch.port);
+        let running = self
+            .server
+            .read(cx)
+            .launch()
+            .map(|launch| launch.public_port);
         let to = running.unwrap_or(self.config.port);
         let Some(key) = secrets::read(Secret::Sharing) else {
             self.sharing = Sharing::Failed("There is no key. Make a new one".into());
@@ -107,6 +115,7 @@ impl Launcher {
                 address.to_string()
             });
             let address = format!("http://{host}:{}/v1", way.port);
+            let address_text = address.clone();
             rows.push(ui::row(
                 "Address for them",
                 Some(
@@ -122,6 +131,21 @@ impl Launcher {
                 .value(way.key.clone())
                 .tooltip("Copy")
                 .accessibility_label("Copy the key");
+            rows.push(ui::row(
+                "QR code",
+                Some(
+                    "Holds the address and the key, so show it only to who may use the model"
+                        .into(),
+                ),
+                Button::new("show-qr")
+                    .label("Show")
+                    .accessibility_label("Show the QR code")
+                    .outline()
+                    .on_click({
+                        let text = format!("{address_text}\n{}", way.key);
+                        cx.listener(move |_, _, window, cx| show_code(&text, window, cx))
+                    }),
+            ));
             rows.push(self.key_row(Some(key), cx));
         } else {
             rows.push(self.key_row(None, cx));
@@ -147,6 +171,45 @@ impl Launcher {
             ),
         )
     }
+}
+
+/// Dark on white whatever the theme, as not every phone reads the other way.
+fn show_code(text: &str, window: &mut Window, cx: &mut Context<Launcher>) {
+    const SIDE: f32 = 280.;
+    let Ok(code) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
+        return;
+    };
+    let code = Rc::new(code);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let code = code.clone();
+        let picture = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                window.paint_quad(fill(bounds, rgb(0xFFFFFF)));
+                // Four empty ones around it belong to the code.
+                let step = bounds.size.width / (code.size() + 8) as f32;
+                for y in 0..code.size() {
+                    for x in (0..code.size()).filter(|x| code.get_module(*x, y)) {
+                        let at = |n: i32| step * (n + 4) as f32;
+                        let origin = bounds.origin + point(at(x), at(y));
+                        // A little larger, so that no lines show between them.
+                        let square = size(step + px(0.3), step + px(0.3));
+                        window.paint_quad(fill(Bounds::new(origin, square), rgb(0x000000)));
+                    }
+                }
+            },
+        )
+        .size(px(SIDE));
+        alert
+            .title("Scan it with the phone's camera")
+            .description(
+                v_flex()
+                    .gap(px(12.))
+                    .child("It gives two lines of text: the address, and the key.")
+                    .child(h_flex().justify_center().child(picture)),
+            )
+            .ok_text("Close")
+    });
 }
 
 fn copied(id: &'static str, label: &'static str, value: String) -> Div {

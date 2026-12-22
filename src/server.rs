@@ -14,6 +14,7 @@ use crate::{
     engine::Engine,
     launch::Launch,
     process::{Event, Process},
+    usage::{self, Request},
 };
 
 /// ninfer logs its speed every five seconds while it answers.
@@ -66,6 +67,8 @@ pub struct Server {
     speed: Option<(f32, Instant)>,
     /// Why the last one ended, once it is started again.
     crash: Option<String>,
+    /// Requests that were done since they were last asked for.
+    done: Vec<Request>,
     log: VecDeque<SharedString>,
     /// The log's scroll position; it follows the end until scrolled up.
     log_list: ListState,
@@ -80,6 +83,7 @@ impl Server {
             running: None,
             speed: None,
             crash: None,
+            done: Vec::new(),
             log: VecDeque::new(),
             log_list,
         }
@@ -124,6 +128,10 @@ impl Server {
     pub fn refuse(&mut self, why: String, cx: &mut Context<Self>) {
         self.status = Status::Failed(why.into());
         cx.notify();
+    }
+
+    pub fn take_done(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.done)
     }
 
     /// Why the server had to be started again; told once.
@@ -235,6 +243,7 @@ impl Server {
                 if let Some(speed) = ninfer_speed(&line) {
                     self.speed = Some((speed, Instant::now()));
                 }
+                self.done.extend(usage::read_line(&line));
                 self.push_line(line);
             }
             Event::Exited(code) => self.on_exit(code, cx),

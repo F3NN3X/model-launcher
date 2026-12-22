@@ -6,6 +6,7 @@ mod apps;
 mod bench;
 mod claude;
 mod config;
+mod door;
 mod engine;
 mod engines;
 mod files;
@@ -21,6 +22,8 @@ mod packs;
 mod preset;
 mod preset_file;
 mod process;
+mod relay;
+mod report;
 mod secrets;
 mod server;
 mod startup;
@@ -29,6 +32,7 @@ mod transfer;
 mod tray;
 mod ui;
 mod updates;
+mod usage;
 mod view;
 
 use gpui_kit::{App, QuitMode};
@@ -60,7 +64,7 @@ fn main() {
             gpui_kit::init(cx);
             // Windows shows notifications only for an app it can name.
             cx.set_app_identity("F3NN3X.ModelLauncher", tray::APP_NAME);
-            ui::apply_theme(cx);
+            ui::apply_theme(false, cx);
             view::open(view::Opening { start, hidden }, cx);
         });
 }

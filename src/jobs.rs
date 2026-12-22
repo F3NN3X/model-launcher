@@ -1,6 +1,7 @@
 //! The downloads and moves under way, each on a thread of its own.
 
 use std::{
+    mem,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
     thread,
@@ -37,7 +38,8 @@ pub enum Work {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
-    /// A move, while another one is under way: disks are slower at two.
+    /// For its turn. Moves go one at a time, as disks are slower at two, and
+    /// downloads as many as the user allows.
     Waiting,
     Running,
     /// Told to stop, which takes effect with the next bytes.
@@ -96,6 +98,8 @@ pub struct Finished {
 pub struct Jobs {
     jobs: Vec<Job>,
     next_id: usize,
+    /// Downloads at the same time.
+    at_once: usize,
 }
 
 impl EventEmitter<Finished> for Jobs {}
@@ -106,6 +110,7 @@ impl Jobs {
         let mut jobs = Self {
             jobs: Vec::new(),
             next_id: 0,
+            at_once: config.downloads_at_once.0,
         };
         for engine in Engine::ALL {
             for dir in config.model_dirs(engine) {
@@ -178,9 +183,7 @@ impl Jobs {
     }
 
     fn run_or_wait(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let is_move = |job: &Job| matches!(job.work, Work::Move(_));
-        let busy = self.jobs.iter().any(|job| job.is_active() && is_move(job));
-        if busy && is_move(&self.jobs[ix]) {
+        if !self.has_turn(ix) {
             self.jobs[ix].state = State::Waiting;
             cx.notify();
         } else {
@@ -188,10 +191,53 @@ impl Jobs {
         }
     }
 
-    fn run_next_waiting(&mut self, cx: &mut Context<Self>) {
-        let next = self.jobs.iter().position(|j| j.state == State::Waiting);
-        if let Some(ix) = next {
-            self.run_or_wait(ix, cx);
+    fn has_turn(&self, ix: usize) -> bool {
+        let work = &self.jobs[ix].work;
+        let most = match work {
+            Work::Download(_) => self.at_once,
+            Work::Move(_) => 1,
+            Work::Install { .. } => return true,
+        };
+        let same =
+            |job: &&Job| job.is_active() && mem::discriminant(&job.work) == mem::discriminant(work);
+        self.jobs.iter().filter(same).count() < most
+    }
+
+    fn run_waiting(&mut self, cx: &mut Context<Self>) {
+        let next = |this: &Self| {
+            (0..this.jobs.len())
+                .find(|ix| this.jobs[*ix].state == State::Waiting && this.has_turn(*ix))
+        };
+        while let Some(ix) = next(self) {
+            self.run(ix, cx);
+        }
+    }
+
+    pub fn set_at_once(&mut self, at_once: usize, cx: &mut Context<Self>) {
+        self.at_once = at_once;
+        self.run_waiting(cx);
+    }
+
+    /// Whether another one that waits comes before it.
+    pub fn is_behind(&self, id: usize) -> bool {
+        let waiting =
+            |job: &&Job| job.state == State::Waiting && matches!(job.work, Work::Download(_));
+        self.jobs
+            .iter()
+            .find(waiting)
+            .is_some_and(|job| job.id != id)
+    }
+
+    /// Let a download that waits go before the others that do.
+    pub fn put_first(&mut self, id: usize, cx: &mut Context<Self>) {
+        let first = self.jobs.iter().position(|j| j.state == State::Waiting);
+        if let (Some(ix), Some(first)) = (self.position(id), first)
+            && first < ix
+            && self.jobs[ix].state == State::Waiting
+        {
+            let job = self.jobs.remove(ix);
+            self.jobs.insert(first, job);
+            cx.notify();
         }
     }
 
@@ -205,7 +251,10 @@ impl Jobs {
     pub fn stop(&mut self, id: usize, cx: &mut Context<Self>) {
         if let Some(ix) = self.position(id) {
             let job = &mut self.jobs[ix];
-            if job.state == State::Running {
+            if job.state == State::Waiting {
+                job.state = State::Paused;
+                cx.notify();
+            } else if job.state == State::Running {
                 job.control.stop.store(true, Relaxed);
                 job.state = State::Stopping;
                 cx.notify();
@@ -300,7 +349,7 @@ impl Jobs {
             }
             (Err(err), _) => job.state = State::Failed(format!("{err:#}")),
         }
-        self.run_next_waiting(cx);
+        self.run_waiting(cx);
         cx.notify();
     }
 }

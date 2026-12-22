@@ -5,9 +5,12 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -31,6 +34,9 @@ pub struct Wanted {
     pub file: String,
     pub bytes: u64,
     pub sha256: String,
+    /// A newer version, which takes the place of the file that has its name.
+    #[serde(default)]
+    pub replaces: bool,
 }
 
 impl Wanted {
@@ -39,6 +45,15 @@ impl Wanted {
         let owner = self.repo.split('/').next().unwrap_or_default();
         Self {
             file: format!("{owner}-{}", self.file),
+            ..self.clone()
+        }
+    }
+
+    /// The same file, to replace the one here that is called `file`.
+    pub fn in_place_of(&self, file: &str) -> Self {
+        Self {
+            file: file.into(),
+            replaces: true,
             ..self.clone()
         }
     }
@@ -95,6 +110,53 @@ pub enum End {
     Stopped,
 }
 
+/// How fast all downloads together may be.
+pub struct Limit {
+    /// Bytes per second; 0 for as fast as it goes.
+    speed: AtomicU64,
+    /// When the next bytes are due.
+    next: Mutex<Option<Instant>>,
+}
+
+static LIMIT: Limit = Limit::none();
+
+/// Limit all downloads to `speed` bytes per second, or not with 0.
+pub fn set_speed_limit(speed: u64) {
+    LIMIT.speed.store(speed, Relaxed);
+}
+
+impl Limit {
+    const fn none() -> Self {
+        Self {
+            speed: AtomicU64::new(0),
+            next: Mutex::new(None),
+        }
+    }
+
+    /// Wait for as long as `bytes` take, unless the user stops it.
+    fn wait(&self, bytes: u64, control: &Control) {
+        let speed = self.speed.load(Relaxed);
+        if speed == 0 {
+            return;
+        }
+        let due = {
+            let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            // Time in which nothing was loaded is not made up for.
+            let start = next.map_or(now, |next| next.max(now));
+            *next = Some(start + Duration::from_secs_f64(bytes as f64 / speed as f64));
+            start
+        };
+        while !control.stop.load(Relaxed) && self.speed.load(Relaxed) != 0 {
+            let left = due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            thread::sleep(left.min(Duration::from_millis(200)));
+        }
+    }
+}
+
 /// Download `wanted` into `dir`, carrying on where an earlier try stopped.
 /// `open` reads it from a byte on.
 pub fn download(
@@ -105,7 +167,8 @@ pub fn download(
     pause: Duration,
 ) -> Result<End> {
     let target = dir.join(&wanted.file);
-    ensure!(!target.exists(), "{} already exists", target.display());
+    let is_free = || wanted.replaces || !target.exists();
+    ensure!(is_free(), "{} already exists", target.display());
     files::write_atomic(&wanted.note(dir), &serde_json::to_string(wanted)?)?;
     let part = wanted.part(dir);
     let mut out = OpenOptions::new()
@@ -125,7 +188,7 @@ pub fn download(
         let read = open(have).and_then(|source| {
             // Never more than the file has, whatever the server sends.
             let source = source.take(wanted.bytes - have);
-            append(source, &mut out, &mut have, control)
+            append(source, &mut out, &mut have, control, &LIMIT)
         });
         failed = if have > before { 0 } else { failed + 1 };
         let Err(err) = read else { continue };
@@ -145,15 +208,28 @@ pub fn download(
         discard(wanted, dir)?;
         bail!("The file arrived damaged and was deleted. Download it again");
     }
-    ensure!(!target.exists(), "{} already exists", target.display());
-    fs::rename(&part, &target).with_context(|| format!("write {}", target.display()))?;
+    ensure!(is_free(), "{} already exists", target.display());
+    fs::rename(&part, &target).with_context(|| {
+        let hint = if wanted.replaces {
+            ". Stop the server if it uses this model, then try again"
+        } else {
+            ""
+        };
+        format!("{} could not be written{hint}", target.display())
+    })?;
     discard(wanted, dir)?;
     Ok(End::Finished)
 }
 
 /// Copy until the source ends or the user stops it. Only reading may be tried
 /// again: a full disk stays full.
-fn append(mut source: impl Read, out: &mut File, have: &mut u64, control: &Control) -> Result<()> {
+fn append(
+    mut source: impl Read,
+    out: &mut File,
+    have: &mut u64,
+    control: &Control,
+    limit: &Limit,
+) -> Result<()> {
     let mut buffer = vec![0; BUFFER];
     while !control.stop.load(Relaxed) {
         let read = match source.read(&mut buffer) {
@@ -166,6 +242,7 @@ fn append(mut source: impl Read, out: &mut File, have: &mut u64, control: &Contr
             .map_err(|err| Permanent(format!("The file could not be written: {err}")))?;
         *have += read as u64;
         control.done.store(*have, Relaxed);
+        limit.wait(read as u64, control);
     }
     Ok(())
 }
@@ -266,7 +343,7 @@ fn copy_over(from: &Path, target: &Path, control: &Control) -> Result<End> {
         let bytes = source.metadata()?.len();
         let mut out = File::create(&copy).with_context(|| format!("write {}", copy.display()))?;
         let mut have = 0;
-        append(source, &mut out, &mut have, control)?;
+        append(source, &mut out, &mut have, control, &Limit::none())?;
         if control.stop.load(Relaxed) {
             return Ok(End::Stopped);
         }
@@ -303,8 +380,42 @@ mod tests {
             path: "sub/m.basalt".into(),
             file: "m.basalt".into(),
             bytes: bytes.len() as u64,
+            replaces: false,
             sha256: sum.iter().map(|byte| format!("{byte:02x}")).collect(),
         }
+    }
+
+    #[test]
+    fn a_newer_version_takes_the_place_of_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("m.basalt"), "old").unwrap();
+        let open = |from: u64| -> Result<Box<dyn Read>> { Ok(Box::new(&TEXT[from as usize..])) };
+        let new = wanted(TEXT);
+        assert!(get(&new, dir.path(), &Control::default(), open).is_err());
+        let new = Wanted {
+            replaces: true,
+            ..new
+        };
+        let end = get(&new, dir.path(), &Control::default(), open).unwrap();
+        assert_eq!(end, End::Finished);
+        assert_eq!(fs::read(dir.path().join("m.basalt")).unwrap(), TEXT);
+    }
+
+    #[test]
+    fn the_speed_limit_is_for_all_together() {
+        let limit = Limit::none();
+        limit.speed.store(1000, Relaxed);
+        let started = Instant::now();
+        thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    limit.wait(100, &Control::default());
+                    limit.wait(100, &Control::default());
+                });
+            }
+        });
+        // The last of six pieces is due after the five before it.
+        assert!(started.elapsed() >= Duration::from_millis(490));
     }
 
     /// Gives `text` in pieces of ten bytes, each followed by a dropped line.

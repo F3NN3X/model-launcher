@@ -1,7 +1,7 @@
 //! What Basalt prints, newest at the bottom.
 
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, button::Button, scroll::ScrollableElement as _, v_flex,
+    Disableable as _, Sizable as _, button::Button, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, IntoElement, ParentElement as _, Styled as _, div, list, px,
@@ -17,22 +17,27 @@ impl Launcher {
         let header = ui::page_header(
             "Server log",
             "The last start, up to 5,000 lines",
-            Button::new("copy-log")
-                .label("Copy all")
-                .outline()
-                .small()
-                .disabled(empty)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let lines: Vec<&str> = this
-                        .server
-                        .read(cx)
-                        .log()
-                        .iter()
-                        .map(|line| line.as_ref())
-                        .collect();
-                    let text = lines.join("\n");
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                })),
+            h_flex()
+                .gap(px(8.))
+                .child(self.report_button("report-from-log", cx).small())
+                .child(
+                    Button::new("copy-log")
+                        .label("Copy all")
+                        .outline()
+                        .small()
+                        .disabled(empty)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let lines: Vec<&str> = this
+                                .server
+                                .read(cx)
+                                .log()
+                                .iter()
+                                .map(|line| line.as_ref())
+                                .collect();
+                            let text = lines.join("\n");
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        })),
+                ),
         );
         let body = if empty {
             ui::note("Nothing yet. The log fills when a server starts.").into_any_element()

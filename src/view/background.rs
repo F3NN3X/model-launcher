@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, ShowWindowAsync},
 };
 
-use super::Launcher;
+use super::{Launcher, Page};
 use crate::{
     config::Config,
     instance::{self, Wish},
@@ -119,7 +119,7 @@ impl Launcher {
                 self.start(window, cx);
             }
             Action::Start => {}
-            Action::Stop => self.server.update(cx, |server, cx| server.stop(cx)),
+            Action::Stop => self.stop_by_hand(cx),
             Action::Run(ix) => {
                 self.select(ix, window, cx);
                 let running = self.server.read(cx).launch();
@@ -172,9 +172,15 @@ impl Launcher {
             }
             self.seen_status = status;
             self.update_tray(cx);
+            self.sync_on_demand(cx);
             self.sync_sharing(cx);
+            self.usage.save();
+            if *self.server.read(cx).status() == Status::Ready {
+                self.end_guide(cx);
+            }
             self.go_on_with_test(window, cx);
         }
+        self.count_usage(&server, cx);
         if let Some(why) = server.update(cx, |server, _| server.take_crash()) {
             let what = "The server ended and is starting again";
             if window.is_window_active() {
@@ -193,6 +199,10 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Only now is it known which engine suits the card.
+        if self.page == Page::Guide && self.is_hub_new() {
+            self.prepare_guide(cx);
+        }
         let memory = monitor.read(cx).memory();
         if *self.server.read(cx).status() == Status::Ready && self.low_ram.check(memory) {
             let free = memory.free_ram.unwrap_or_default();

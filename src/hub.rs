@@ -296,6 +296,7 @@ fn read_files(engine: Engine, repo: &str, json: impl Read) -> Result<Vec<Wanted>
                 path: entry.path,
                 bytes: entry.size,
                 sha256: entry.lfs?.oid,
+                replaces: false,
             })
         })
         .collect())
@@ -433,6 +434,7 @@ mod tests {
                 file: "M.basalt".into(),
                 bytes: 99,
                 sha256: "ab".into(),
+                replaces: false,
             }]
         );
     }

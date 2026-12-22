@@ -1,6 +1,6 @@
 //! Finding models on Hugging Face and downloading them.
 
-use std::time::SystemTime;
+use std::{path::PathBuf, time::SystemTime};
 
 use gpui_kit::component::{
     Disableable as _, IndexPath, Selectable as _, Sizable as _,
@@ -232,6 +232,11 @@ impl Launcher {
         cx.notify();
     }
 
+    /// Whether nothing was asked yet.
+    pub(super) fn is_hub_new(&self) -> bool {
+        self.hub.asked.is_none()
+    }
+
     /// Ask again, as another token may give other answers.
     pub(super) fn forget_hub(&mut self) {
         self.hub.asked = None;
@@ -239,7 +244,21 @@ impl Launcher {
 
     fn download(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
         let engine = self.hub.engine;
-        let dir = self.config.models_dir(engine);
+        let old = self.packs.iter().chain(&self.tables);
+        let old = old
+            .filter(|pack| wanted.replaces && pack.engine == engine)
+            .find(|pack| pack.file == wanted.file);
+        let dir = old.map_or_else(|| self.config.models_dir(engine), |pack| pack.dir.clone());
+        self.download_into(engine, dir, wanted, cx);
+    }
+
+    pub(super) fn download_into(
+        &mut self,
+        engine: Engine,
+        dir: PathBuf,
+        wanted: Wanted,
+        cx: &mut Context<Self>,
+    ) {
         self.jobs.update(cx, |jobs, cx| {
             if jobs.download_of(&wanted).is_none() {
                 jobs.start(engine, dir, Work::Download(wanted), cx);
@@ -403,7 +422,7 @@ impl Launcher {
             .filter(move |repo| filter.keeps(repo, &text, now))
     }
 
-    fn repo_row(&self, ix: usize, repo: &Repo, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn repo_row(&self, ix: usize, repo: &Repo, cx: &mut Context<Self>) -> AnyElement {
         let files = self
             .hub
             .open
@@ -538,6 +557,10 @@ impl Launcher {
             here(&f.file)
                 .is_some_and(|pack| pack.bytes == f.bytes && !self.model_updates.differs(pack, f))
         });
+        let older = [file, &with_owner]
+            .into_iter()
+            .filter_map(|f| here(&f.file))
+            .find(|pack| self.model_updates.differs(pack, file));
         let both_taken = here(&file.file).is_some() && here(&with_owner.file).is_some();
         let job = self.jobs.read(cx).download_of(file);
         let (label, wanted) = match job {
@@ -546,10 +569,14 @@ impl Launcher {
                 (format!("{percent}%").into(), None)
             }
             Some(job) if job.state == State::Paused => ("Paused".into(), None),
+            Some(job) if job.state == State::Waiting => ("Waiting".into(), None),
             Some(_) => ("Failed".into(), None),
             None if installed => ("Installed".into(), None),
-            // Its own older version has the name, and goes first.
-            None if both_taken => ("Older one is here".into(), None),
+            None if older.is_some() => (
+                "Update".into(),
+                older.map(|pack| file.in_place_of(&pack.file)),
+            ),
+            None if both_taken => ("Name is taken".into(), None),
             None if here(&file.file).is_some() => ("Download".into(), Some(with_owner)),
             None => ("Download".into(), Some(file.clone())),
         };

@@ -18,7 +18,7 @@ use crate::{
     engine::Engine,
     jobs::gib,
     packs,
-    preset::{Choice, NATIVE_CONTEXT},
+    preset::{Choice, NATIVE_CONTEXT, Preset},
     system, ui,
 };
 
@@ -53,7 +53,25 @@ impl Launcher {
                 ),
         );
 
-        let model = ui::card([
+        let memory_row = self.shortage(p, cx).map(|(why, fitted)| {
+            let button = fitted.map(|fitted| {
+                Button::new("fit-preset")
+                    .label("Use settings that fit")
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let (context, kv) = (fitted.context, fitted.kv);
+                        this.edit(cx, |p| Preset { context, kv, ..p });
+                        this.sync(false, window, cx);
+                    }))
+            });
+            ui::row(
+                "Will probably not fit",
+                Some(format!("{why}. This is an estimate").into()),
+                h_flex().children(button),
+            )
+        });
+        let model = [
             ui::row(
                 "Preset name",
                 None,
@@ -70,7 +88,8 @@ impl Launcher {
                         .placeholder("Choose a model"),
                 ),
             ),
-        ]);
+        ];
+        let model = ui::card(model.into_iter().chain(memory_row));
 
         let forced_kv = p.effective_kv() != p.kv || p.context.0 >= NATIVE_CONTEXT;
         let kv_about = if forced_kv {

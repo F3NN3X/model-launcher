@@ -1,5 +1,7 @@
-//! The look shared with Rust Panel and Seam: a dark palette, a type scale and
+//! The look shared with Rust Panel and Seam: a dark and a light palette, a type scale and
 //! the card / row / section building blocks on top of gpui-component.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Button;
@@ -16,69 +18,98 @@ pub const SIDEBAR_WIDTH: f32 = 240.;
 pub const TITLE_BAR_HEIGHT: f32 = 48.;
 pub const DISPLAY_FONT: &str = "Segoe UI Variable Display";
 
+/// Which of the two palettes is in use.
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+pub fn is_light() -> bool {
+    LIGHT.load(Relaxed)
+}
+
+fn pick(dark: u32, light: u32) -> Hsla {
+    rgb(if is_light() { light } else { dark }).into()
+}
+
 pub mod color {
     use super::*;
 
     pub fn sidebar() -> Hsla {
-        rgb(0x1A1A1A).into()
+        pick(0x1A1A1A, 0xF0F0F0)
     }
     pub fn page() -> Hsla {
-        rgb(0x202020).into()
+        pick(0x202020, 0xF8F8F8)
     }
     pub fn card() -> Hsla {
-        rgb(0x2A2A2A).into()
+        pick(0x2A2A2A, 0xFFFFFF)
     }
     pub fn raised() -> Hsla {
-        rgb(0x333333).into()
+        pick(0x333333, 0xE4E4E4)
     }
     pub fn well() -> Hsla {
-        rgb(0x1C1C1C).into()
+        pick(0x1C1C1C, 0xF0F0F0)
     }
     pub fn hairline() -> Hsla {
-        rgba(0xF3F3F314).into()
+        if is_light() {
+            rgba(0x0000001A).into()
+        } else {
+            rgba(0xF3F3F314).into()
+        }
     }
     pub fn hairline_strong() -> Hsla {
-        rgba(0xF3F3F329).into()
+        if is_light() {
+            rgba(0x00000033).into()
+        } else {
+            rgba(0xF3F3F329).into()
+        }
     }
     pub fn control_stroke() -> Hsla {
-        rgb(0x8A8A8A).into()
+        pick(0x8A8A8A, 0x767676)
     }
     pub fn text() -> Hsla {
-        rgb(0xF3F3F3).into()
+        pick(0xF3F3F3, 0x1A1A1A)
     }
     pub fn text_secondary() -> Hsla {
-        rgb(0xB0B0B0).into()
+        pick(0xB0B0B0, 0x4A4A4A)
     }
     pub fn text_muted() -> Hsla {
-        rgb(0xA0A0A0).into()
+        pick(0xA0A0A0, 0x606060)
     }
     pub fn accent() -> Hsla {
+        pick(0xFFB020, 0x8F5A00)
+    }
+    /// The main button, which carries dark text in both palettes.
+    pub fn button() -> Hsla {
         rgb(0xFFB020).into()
     }
-    pub fn on_accent() -> Hsla {
+    pub fn on_button() -> Hsla {
         rgb(0x1A1A1A).into()
     }
     pub fn positive() -> Hsla {
-        rgb(0x4CC38A).into()
+        pick(0x4CC38A, 0x17713F)
     }
     pub fn negative() -> Hsla {
-        rgb(0xF07A7D).into()
+        pick(0xF07A7D, 0xB82F34)
     }
     pub fn basalt() -> Hsla {
-        rgb(0x7FB4F5).into()
+        pick(0x7FB4F5, 0x1D5CA8)
     }
     pub fn ninfer() -> Hsla {
-        rgb(0xC79BF2).into()
+        pick(0xC79BF2, 0x7638B0)
     }
     pub fn ninfer_all() -> Hsla {
-        rgb(0xF095C4).into()
+        pick(0xF095C4, 0xA82C70)
     }
 }
 
-/// Dark mode with these colours mapped onto gpui-component's tokens, so
+/// The kit's theme with these colours mapped onto gpui-component's tokens, so
 /// inputs, selects, switches and buttons match the hand-built pieces.
-pub fn apply_theme(cx: &mut App) {
-    Theme::change(ThemeMode::Dark, None, cx);
+pub fn apply_theme(light: bool, cx: &mut App) {
+    LIGHT.store(light, Relaxed);
+    let mode = if light {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    };
+    Theme::change(mode, None, cx);
     Theme::update(cx, |t| {
         t.font_family = "Segoe UI Variable Text".into();
         t.font_size = px(14.);
@@ -96,14 +127,14 @@ pub fn apply_theme(cx: &mut App) {
         t.caret = color::text();
         t.selection = color::accent().opacity(0.35);
 
-        t.primary = color::accent();
-        t.primary_hover = color::accent().opacity(0.9);
-        t.primary_active = color::accent().opacity(0.8);
-        t.primary_foreground = color::on_accent();
-        t.button_primary = color::accent();
-        t.button_primary_hover = color::accent().opacity(0.9);
-        t.button_primary_active = color::accent().opacity(0.8);
-        t.button_primary_foreground = color::on_accent();
+        t.primary = color::button();
+        t.primary_hover = color::button().opacity(0.9);
+        t.primary_active = color::button().opacity(0.8);
+        t.primary_foreground = color::on_button();
+        t.button_primary = color::button();
+        t.button_primary_hover = color::button().opacity(0.9);
+        t.button_primary_active = color::button().opacity(0.8);
+        t.button_primary_foreground = color::on_button();
 
         t.secondary = color::card();
         t.secondary_hover = color::raised();
@@ -123,8 +154,8 @@ pub fn apply_theme(cx: &mut App) {
         t.list_hover = color::raised();
         t.list_active = color::raised();
         t.list_active_border = color::hairline_strong();
-        t.switch = color::raised();
-        t.switch_thumb = color::text();
+        t.switch = pick(0x333333, 0xA8A8A8);
+        t.switch_thumb = pick(0xF3F3F3, 0xFFFFFF);
         t.group_box = color::card();
         t.title_bar = color::sidebar();
         t.title_bar_border = color::hairline();
@@ -314,11 +345,11 @@ pub fn logo(size: f32) -> Div {
         .justify_center()
         .size(px(size))
         .rounded(px(size * 7. / 32.))
-        .bg(color::accent())
+        .bg(rgb(0xFFB020))
         .child(
             Icon::new(IconName::Play)
                 .size(px(size * 0.65))
-                .text_color(color::on_accent()),
+                .text_color(rgb(0x1A1A1A)),
         )
 }
 

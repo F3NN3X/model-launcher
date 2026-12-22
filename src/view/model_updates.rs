@@ -1,7 +1,7 @@
 //! Looking for newer versions of the models that are here.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
@@ -15,8 +15,8 @@ const FRESH: Duration = Duration::from_secs(6 * 3600);
 
 pub(super) struct ModelUpdates {
     pub origins: Origins,
-    /// By engine and file, those with a newer version.
-    newer: HashSet<(Engine, String)>,
+    /// By engine and file, the newer versions there are.
+    newer: HashMap<(Engine, String), Wanted>,
     asked: Option<Instant>,
 }
 
@@ -24,13 +24,19 @@ impl ModelUpdates {
     pub fn load() -> Self {
         Self {
             origins: Origins::load(),
-            newer: HashSet::new(),
+            newer: HashMap::new(),
             asked: None,
         }
     }
 
     pub fn has_newer(&self, pack: &Pack) -> bool {
-        self.newer.contains(&(pack.engine, pack.file.clone()))
+        self.newer.contains_key(&(pack.engine, pack.file.clone()))
+    }
+
+    /// What to download to replace `pack` with its newer version.
+    pub fn update_of(&self, pack: &Pack) -> Option<Wanted> {
+        let newer = self.newer.get(&(pack.engine, pack.file.clone()))?;
+        Some(newer.in_place_of(&pack.file))
     }
 
     /// Whether `pack` is known to be another version than `wanted`.
@@ -68,6 +74,10 @@ impl Launcher {
         wanted: Wanted,
         cx: &mut Context<Self>,
     ) {
+        let wanted = Wanted {
+            replaces: false,
+            ..wanted
+        };
         self.model_updates.origins.insert(engine, wanted);
         self.model_updates.origins.save();
         self.model_updates.asked = None;
@@ -96,16 +106,15 @@ impl Launcher {
         cx.spawn(async move |this, cx| {
             let (newer, failed) = cx
                 .background_spawn(async move {
-                    let (mut newer, mut failed) = (HashSet::new(), false);
+                    let (mut newer, mut failed) = (HashMap::new(), false);
                     for ((engine, repo), files) in repos {
                         let Ok(listed) = hub::files(engine, &repo) else {
                             failed = true;
                             continue;
                         };
-                        let changed = files
-                            .into_iter()
-                            .filter(|(_, origin)| origin.newer(&listed).is_some());
-                        newer.extend(changed.map(|(file, _)| (engine, file)));
+                        newer.extend(files.into_iter().filter_map(|(file, origin)| {
+                            Some(((engine, file), origin.newer(&listed)?.clone()))
+                        }));
                     }
                     (newer, failed)
                 })

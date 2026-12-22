@@ -9,7 +9,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Subscription
 
 use super::Launcher;
 use crate::{
-    config::Config,
+    config::{AtOnce, Config, Theme},
     engine::Engine,
     packs::{self, Pack},
     preset::{Choice, ContextSize, Drafter, IdleUnload, Kv, NgramTable, Preset, Vision},
@@ -38,9 +38,33 @@ pub(super) struct Fields {
     pub port: Entity<InputState>,
     /// Only for typing a new one; a saved token is never shown.
     pub token: Entity<InputState>,
+    pub idle_stop: Entity<Options>,
+    pub theme: Entity<Options>,
+    pub downloads_at_once: Entity<Options>,
+    pub download_limit: Entity<InputState>,
     /// The engine whose choices the selects list.
     engine: Engine,
 }
+
+const THEMES: [(Theme, &str); 3] = [
+    (Theme::System, "As in Windows"),
+    (Theme::Dark, "Dark"),
+    (Theme::Light, "Light"),
+];
+const IDLE_STOPS: [(IdleUnload, &str); 5] = [
+    (IdleUnload(0), "Never"),
+    (IdleUnload(300), "After 5 minutes"),
+    (IdleUnload(900), "After 15 minutes"),
+    (IdleUnload(1800), "After 30 minutes"),
+    (IdleUnload(3600), "After 1 hour"),
+];
+const AT_ONCE: [(AtOnce, &str); 5] = [
+    (AtOnce(1), "1"),
+    (AtOnce(2), "2"),
+    (AtOnce(3), "3"),
+    (AtOnce(4), "4"),
+    (AtOnce(8), "8"),
+];
 
 impl Fields {
     pub fn new(
@@ -110,6 +134,22 @@ impl Fields {
                 Some(Config { port, ..c })
             }),
             token: form.token(),
+            idle_stop: form.setting(&IDLE_STOPS, |c, idle_stop_secs| Config {
+                idle_stop_secs,
+                ..c
+            }),
+            theme: form.setting(&THEMES, |c, theme| Config { theme, ..c }),
+            downloads_at_once: form.setting(&AT_ONCE, |c, downloads_at_once| Config {
+                downloads_at_once,
+                ..c
+            }),
+            download_limit: form.number(|c, n| {
+                let download_limit = (n <= 100_000).then_some(n)?;
+                Some(Config {
+                    download_limit,
+                    ..c
+                })
+            }),
             engine,
         };
         (fields, subs)
@@ -161,6 +201,28 @@ impl Form<'_, '_> {
                 let options = T::options(this.fields.engine);
                 if let Some(choice) = ix.and_then(|ix| options.get(ix)) {
                     this.edit(cx, |p| apply(p, *choice));
+                }
+            },
+        );
+        self.subs.push(sub);
+        state
+    }
+
+    /// A list for a setting that is not a preset's.
+    fn setting<T: Copy + PartialEq + 'static>(
+        &mut self,
+        choices: &'static [(T, &'static str)],
+        apply: fn(Config, T) -> Config,
+    ) -> Entity<Options> {
+        let state = self.select(choices.iter().map(|(_, label)| (*label).into()).collect());
+        let sub = self.cx.subscribe_in(
+            &state,
+            self.window,
+            move |this, state, _: &SelectEvent<Vec<SharedString>>, window, cx| {
+                let ix = state.read(cx).selected_index(cx).map(|ix| ix.row);
+                if let Some((choice, _)) = ix.and_then(|ix| choices.get(ix)) {
+                    this.set_config(apply(this.config.clone(), *choice), cx);
+                    this.apply_look(window, cx);
                 }
             },
         );
@@ -290,6 +352,16 @@ impl Launcher {
         let all = c.models_folder.clone().unwrap_or_default();
         set_text(&f.models_folder, &all.to_string_lossy(), force, window, cx);
         set_number(&f.port, c.port.into(), force, window, cx);
+        set_number(&f.download_limit, c.download_limit, force, window, cx);
+        set_setting(&f.idle_stop, &IDLE_STOPS, c.idle_stop_secs, window, cx);
+        set_setting(&f.theme, &THEMES, c.theme, window, cx);
+        set_setting(
+            &f.downloads_at_once,
+            &AT_ONCE,
+            c.downloads_at_once,
+            window,
+            cx,
+        );
         let model_ix = self
             .packs
             .iter()
@@ -357,6 +429,17 @@ fn set_choice<T: Choice>(
     cx: &mut App,
 ) {
     let ix = T::options(engine).iter().position(|c| *c == value);
+    set_index(state, ix, window, cx);
+}
+
+fn set_setting<T: PartialEq>(
+    state: &Entity<Options>,
+    choices: &[(T, &str)],
+    value: T,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ix = choices.iter().position(|(choice, _)| *choice == value);
     set_index(state, ix, window, cx);
 }
 

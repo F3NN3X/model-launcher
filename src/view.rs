@@ -6,20 +6,22 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    SharedString, Styled as _, Subscription, Window, WindowAppearance, div, px,
 };
 
 use crate::{
     apps,
-    config::{Config, ConfigFile},
+    config::{Config, ConfigFile, Theme},
     engine::Engine,
+    fit,
     jobs::Jobs,
     launch::{self, Launch},
     monitor::{LowRamAlarm, Monitor},
     packs::{self, Pack},
     preset::Preset,
     server::{Server, Status},
-    startup, ui,
+    startup, transfer, ui,
+    usage::Usage,
 };
 
 mod app_update;
@@ -27,11 +29,13 @@ mod apps_page;
 mod background;
 mod engines_page;
 mod form;
+mod guide;
 mod hub_fit;
 mod hub_page;
 mod log_page;
 mod model_updates;
 mod models_page;
+mod on_demand;
 mod preset_files;
 mod preset_page;
 mod server_bar;
@@ -40,6 +44,7 @@ mod sharing;
 mod sidebar;
 mod speed;
 mod token;
+mod usage_page;
 
 use app_update::AppUpdate;
 pub use background::{Opening, open};
@@ -47,14 +52,18 @@ use engines_page::Engines;
 use form::Fields;
 use hub_page::Hub;
 use model_updates::ModelUpdates;
+use on_demand::OnDemand;
 use sharing::Sharing;
 use speed::Test;
 use token::Token;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    /// The first steps, for someone new.
+    Guide,
     Preset,
     Log,
+    Usage,
     Models,
     /// Finding models to download.
     Hub,
@@ -81,6 +90,14 @@ pub struct Launcher {
     /// The status before the last change, to tell the user about a new one.
     seen_status: Status,
     sharing: Sharing,
+    on_demand: OnDemand,
+    usage: Usage,
+    /// How many days the usage page looks back.
+    usage_days: i64,
+    /// Models that were downloaded and have no preset yet.
+    fresh: Vec<(Engine, String)>,
+    /// The guide is under way.
+    in_guide: bool,
     test: Test,
     monitor: Entity<Monitor>,
     low_ram: LowRamAlarm,
@@ -107,6 +124,7 @@ impl Launcher {
             cx.subscribe_in(&jobs, window, Self::on_job_finished),
             cx.observe_in(&server, window, Self::on_server_change),
             cx.observe_in(&monitor, window, Self::on_memory_change),
+            cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
             // A download may have finished while the window was in the back.
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -131,6 +149,11 @@ impl Launcher {
             server,
             seen_status: Status::Stopped,
             sharing: Sharing::default(),
+            on_demand: OnDemand::new(window, cx),
+            usage: Usage::load(),
+            usage_days: 7,
+            fresh: Vec::new(),
+            in_guide: false,
             test: Test::default(),
             monitor,
             low_ram: LowRamAlarm::default(),
@@ -141,7 +164,11 @@ impl Launcher {
             _subscriptions: subs,
         };
         view.sync(true, window, cx);
+        view.apply_look(window, cx);
         view.update_tray(cx);
+        view.apply_download_settings(cx);
+        view.sync_on_demand(cx);
+        view.open_guide_if_new(cx);
         if !view.config.managed.is_empty() {
             view.check_engines(cx);
         }
@@ -157,12 +184,20 @@ impl Launcher {
         if config == self.config {
             return;
         }
-        self.config = config;
+        let before = std::mem::replace(&mut self.config, config);
         self.save_problem = self
             .file
             .save(&self.config)
             .err()
             .map(|err| format!("{err:#}").into());
+        let now = &self.config;
+        if (before.on_demand, before.port) != (now.on_demand, now.port) {
+            self.sync_on_demand(cx);
+        }
+        let downloads = |c: &Config| (c.downloads_at_once, c.download_limit);
+        if downloads(&before) != downloads(&self.config) {
+            self.apply_download_settings(cx);
+        }
         self.update_tray(cx);
         cx.notify();
     }
@@ -186,7 +221,8 @@ impl Launcher {
                 self.sync_sharing(cx);
             }
             Page::Models => self.check_models(cx),
-            Page::Preset | Page::Log => {}
+            Page::Guide => self.prepare_guide(cx),
+            Page::Preset | Page::Log | Page::Usage => {}
         }
         cx.notify();
     }
@@ -235,10 +271,19 @@ impl Launcher {
     /// Start the selected preset, replacing the running server if there is one.
     /// Whether nothing kept it from that.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let preset = self.config.preset();
-        let own_port = self.server.read(cx).launch().map(|running| running.port);
+        self.start_preset(&self.config.preset().clone(), window, cx)
+    }
+
+    fn start_preset(
+        &mut self,
+        preset: &Preset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let running = self.server.read(cx).launch().map(|running| running.port);
+        let own_ports: Vec<u16> = running.into_iter().chain(self.on_demand.port()).collect();
         let launch = Launch::new(&self.config, preset);
-        match (launch::problem(&self.config, preset, own_port), own_port) {
+        match (launch::problem(&self.config, preset, &own_ports), running) {
             // The running server is fine, so its status stays as it is.
             (Some(why), Some(_)) => {
                 window.push_notification(Notification::error(why), cx);
@@ -248,9 +293,15 @@ impl Launcher {
                 self.server.update(cx, |server, cx| server.refuse(why, cx));
                 false
             }
-            (None, own_port) => {
+            (None, running) => {
                 self.update_apps(launch.model, window, cx);
-                self.server.update(cx, |server, cx| match own_port {
+                self.on_demand.held = false;
+                let config = Config {
+                    last_run: Some(preset.name.clone()),
+                    ..self.config.clone()
+                };
+                self.set_config(config, cx);
+                self.server.update(cx, |server, cx| match running {
                     Some(_) => server.restart(launch, cx),
                     None => server.start(launch, cx),
                 });
@@ -258,6 +309,77 @@ impl Launcher {
                 true
             }
         }
+    }
+
+    /// The video memory free now, unless a server of this app holds some of it.
+    fn free_vram(&self, cx: &gpui_kit::App) -> Option<u64> {
+        let (used, total) = self.monitor.read(cx).memory().vram?;
+        let is_ours = self.server.read(cx).launch().is_some();
+        (!is_ours).then_some(((total - used) * f64::from(1 << 30)) as u64)
+    }
+
+    /// Why `preset` probably does not fit in the video memory, and the settings
+    /// that would, if there are any.
+    fn shortage(&self, preset: &Preset, cx: &gpui_kit::App) -> Option<(String, Option<Preset>)> {
+        let pc = self.pc(cx)??;
+        let bytes = self.pack_of(preset)?.bytes;
+        let why = fit::shortage(preset, bytes, pc, self.free_vram(cx))?;
+        let fitted = fit::fitted(preset, bytes, pc);
+        Some((why, (fitted != *preset).then_some(fitted)))
+    }
+
+    fn pack_of(&self, preset: &Preset) -> Option<&Pack> {
+        self.packs
+            .iter()
+            .find(|pack| pack.engine == preset.engine && pack.file == preset.model)
+    }
+
+    /// Start the selected preset, but ask first if it will probably not fit.
+    fn start_or_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((why, fitted)) = self.shortage(self.config.preset(), cx) else {
+            self.start(window, cx);
+            return;
+        };
+        let hint = match fitted {
+            Some(_) => " “Use settings that fit” on the preset's page changes them.",
+            None => "",
+        };
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .title("This will probably not fit")
+                .description(format!("{why}. This is an estimate.{hint}"))
+                .show_cancel(true)
+                .ok_text("Start anyway")
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    true
+                })
+        });
+    }
+
+    /// Dark or light, as set or as in Windows.
+    fn apply_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let light = match self.config.theme {
+            Theme::Dark => false,
+            Theme::Light => true,
+            Theme::System => matches!(
+                window.appearance(),
+                WindowAppearance::Light | WindowAppearance::VibrantLight
+            ),
+        };
+        if light != ui::is_light() {
+            ui::apply_theme(light, cx);
+            window.refresh();
+        }
+    }
+
+    fn apply_download_settings(&mut self, cx: &mut Context<Self>) {
+        transfer::set_speed_limit(u64::from(self.config.download_limit) * 1_000_000);
+        let at_once = self.config.downloads_at_once.0;
+        self.jobs
+            .update(cx, |jobs, cx| jobs.set_at_once(at_once, cx));
     }
 
     /// A banner while the settings cannot be saved.
@@ -283,6 +405,8 @@ impl Render for Launcher {
             Page::Apps => scrolling(self.save_warning(), self.apps_page(cx)),
             Page::Settings => scrolling(self.save_warning(), self.settings_page(cx)),
             Page::Log => self.log_page(cx),
+            Page::Guide => scrolling(self.save_warning(), self.guide_page(cx)),
+            Page::Usage => scrolling(self.save_warning(), self.usage_page(cx)),
         };
         v_flex()
             .size_full()

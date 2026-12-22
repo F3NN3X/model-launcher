@@ -5,6 +5,12 @@ pointed at them. Pick a preset, press *Start server*, and any app that speaks
 the OpenAI or Anthropic API can use the model at `http://127.0.0.1:8081/v1`,
 always under the name `qwen-local`.
 
+![A preset with its settings, and the server running](docs/preset.png)
+
+| Get models | Light look |
+| --- | --- |
+| ![Models from Hugging Face, coloured by whether they run on this PC](docs/get-models.png) | ![The models on this computer](docs/models-light.png) |
+
 It installs and updates the servers for you, or uses copies you have:
 
 - [Basalt](https://github.com/jesdga95/basalt), for `.basalt` models
@@ -29,8 +35,10 @@ install it, which stops a running server first.
 
 ## Using it
 
-First install an engine on the *Engines* page, or set the folder of your own copy
-in *Settings*. Then get a model on the *Models* page and choose it in a preset.
+The first start opens *Get started*, which suggests an engine and a few models that
+fit your card, and starts the first one. *Settings* opens it again. You can also do
+it by hand: install an engine on the *Engines* page or set the folder of your own
+copy in *Settings*, get a model on the *Models* page and choose it in a preset.
 
 - **Presets** hold a model and its settings, such as context, KV cache, drafting
   and vision. The settings shown depend on the model's engine. Changes are saved
@@ -41,6 +49,9 @@ in *Settings*. Then get a model on the *Models* page and choose it in a preset.
 - **Start server** checks the engine, the model and the port first. With a server
   running, selecting another preset turns the button into *Switch to …*, and
   changing the running one offers *Restart to apply*.
+- **Will probably not fit** shows on a preset that needs more video memory than the
+  card has or other apps leave free, and *Start server* asks first. *Use settings
+  that fit* picks a smaller KV cache, then a shorter context. It is an estimate.
 - **Stop** presses Ctrl+C for the engine, so it can finish its work. It is ended
   by force after 30 seconds, or at once while it still loads.
 - **After a crash** a server that had been working is started again, once. If it
@@ -54,6 +65,9 @@ in *Settings*. Then get a model on the *Models* page and choose it in a preset.
   the first NVIDIA card and the free RAM. You get a warning when less than 3 GiB
   of RAM is free.
 
+- **Usage** adds up requests, tokens and speed per day and preset. Only numbers are
+  kept, on this computer, not what was asked or answered.
+
 Closing the window leaves the app and its server running in the tray. Its menu
 starts, stops and switches presets, and is where you quit. If the app crashes,
 Windows ends the server with it, so no video memory stays taken.
@@ -64,6 +78,21 @@ Only one copy runs at a time; starting it again shows the first one's window.
 | --- | --- |
 | `--start` | Starts the preset selected last, also in a copy that already runs |
 | `--hidden` | Opens in the tray, as *Start with Windows* does |
+
+## Starting on request
+
+With *Start the server when an app asks* in *Settings*, the server need not run all
+the time. The app listens at the server's address, and a request starts the preset
+that ran last. *Stop it when nobody asks* ends it again and frees the memory.
+
+- The first request waits while the model loads. That can take a minute or more for
+  a large model, and an app with a short time limit may give up; the next request
+  then finds it running.
+- Only requests that need the model start it. The list of models is answered
+  without, and web pages cannot start it.
+- After *Stop* by hand it stays off until you start it.
+- Model Launcher has to run, which it also does in the tray. The engine then listens
+  two ports above the server's.
 
 ## Engines
 
@@ -107,11 +136,15 @@ makes one with the defaults of the model's engine.
   reads those of the models in view, and marks a file that the engine does not
   load in red.
 - *Newer version* appears on a model when its maker has replaced the file on
-  Hugging Face. The app knows where it downloaded a model from, and recognises
+  Hugging Face. *Update* loads it in place of the old one, and the presets stay as
+  they are. The app knows where it downloaded a model from, and recognises
   others by name and size once they were listed under *Get models*.
 - Hugging Face allows 500 requests in five minutes and gives sizes one model at a
   time. Showing only what works checks every model, which can take some minutes
   the first time. The sizes are kept.
+- Two downloads run at the same time and others wait; *Load next* puts one first.
+  *Settings* has the number and a speed limit for all together.
+- A finished download offers *Create preset* and *Create preset and start*.
 - A download can be paused, and carries on after the connection or the app was
   gone. The file only gets its name once its SHA-256 is right; until then it is
   in `.model-launcher` inside the models folder.
@@ -135,6 +168,12 @@ cache, and so does bf16 above 150,000 tokens, because nothing larger fits on a
 
 *Export* writes all presets to a file and *Import* adds those of one. Look at the
 extra options of presets from someone else, as they go into the engine's command.
+
+*Look* is dark, light or the one Windows uses.
+
+*Copy report* on the log page and in *Settings* copies what helps with a problem:
+versions, the card, the preset and the end of the log. Keys, tokens and your user
+name are taken out, but look it over before you post it.
 
 Settings live in `%LOCALAPPDATA%\ModelLauncher\config.toml`. A file that cannot
 be read is never written over; the window says what is wrong with it.
@@ -172,6 +211,8 @@ phones and computers in your network:
 - They need the key shown there, as `Authorization: Bearer …` or `x-api-key`. It
   is kept in Windows' Credential Manager. *New key* shuts out all that have the
   old one.
+- *QR code* shows the address and the key for a phone to scan. Whoever sees it can
+  use the model.
 - Only the addresses under `/v1/` are passed on, not the engine's page or
   controls. Requests cannot name files on this computer.
 - The connection is **not encrypted**. Use it at home, not in networks you do not
@@ -187,10 +228,10 @@ cargo build --release     # target\release\model-launcher.exe
 cargo test
 ```
 
-A tag such as `v0.2.0`, with the same version in `Cargo.toml`, has GitHub test,
+A tag such as `v0.3.0`, with the same version in `Cargo.toml`, has GitHub test,
 build and publish the installer. To build that yourself, use
 [Inno Setup](https://jrsoftware.org/isinfo.php):
-`iscc /DVersion=0.1.0 installer\setup.iss`.
+`iscc /DVersion=0.3.0 installer\setup.iss`.
 
 To click through and screenshot a debug build from a script, use the kit's
 driver, which reads one command per line:
@@ -222,6 +263,10 @@ runs beside a normal copy.
 | `src/server.rs` | The server's status, speed, log and lifecycle |
 | `src/bench.rs` | The speed test |
 | `src/gate.rs` | Lets other devices in, with the key |
+| `src/door.rs` | Starts the server when an app asks |
+| `src/relay.rs` | Passes requests on, for both of these |
+| `src/usage.rs` | Counts requests and tokens per day and preset |
+| `src/report.rs` | Takes private things out of a report |
 | `src/claude.rs` | Opens Claude Code on the model |
 | `src/preset_file.rs` | Presets in a file of their own |
 | `src/updates.rs`, `installer/` | Newer versions of the app, and its installer |

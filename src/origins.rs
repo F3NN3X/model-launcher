@@ -92,6 +92,7 @@ mod tests {
             file: "m.basalt".into(),
             bytes,
             sha256: sha256.into(),
+            replaces: false,
         }
     }
 

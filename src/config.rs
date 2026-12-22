@@ -8,7 +8,13 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{apps::App, bench::Speed, engine::Engine, engines, files, packs, preset::Preset};
+use crate::{
+    apps::App,
+    bench::Speed,
+    engine::Engine,
+    engines, files, packs,
+    preset::{IdleUnload, Preset},
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +38,18 @@ pub struct Config {
     pub share: bool,
     /// The folder Claude Code was last opened in.
     pub claude_folder: Option<PathBuf>,
+    /// Start the server when an app asks for the model.
+    pub on_demand: bool,
+    /// How long nobody asks for anything before it is stopped then.
+    pub idle_stop_secs: IdleUnload,
+    /// The preset that ran last, by name.
+    pub last_run: Option<String>,
+    pub theme: Theme,
+    pub downloads_at_once: AtOnce,
+    /// Megabytes per second for all downloads together; 0 for no limit.
+    pub download_limit: u32,
+    /// The user has been through the guide, or did not want it.
+    pub knows_guide: bool,
     /// Start the selected preset when the app starts.
     pub start_server: bool,
     /// The user has been told that closing the window leaves the app running.
@@ -44,6 +62,19 @@ pub struct Config {
     pub selected: usize,
     pub presets: Vec<Preset>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    System,
+    Dark,
+    Light,
+}
+
+/// How many downloads go at the same time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AtOnce(pub usize);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelFolder {
@@ -70,6 +101,13 @@ impl Default for Config {
             port: 8081,
             share: false,
             claude_folder: None,
+            on_demand: false,
+            idle_stop_secs: IdleUnload(900),
+            last_run: None,
+            theme: Theme::System,
+            downloads_at_once: AtOnce(2),
+            download_limit: 0,
+            knows_guide: false,
             start_server: false,
             knows_tray: false,
             skipped_apps: Vec::new(),
@@ -188,6 +226,26 @@ impl Config {
         self
     }
 
+    /// The port the engine listens on. When it is started on request, the app is
+    /// at the one that the apps use, and the one after that is for other devices.
+    pub fn engine_port(&self) -> u16 {
+        if self.on_demand {
+            self.port.checked_add(2).unwrap_or(self.port - 2)
+        } else {
+            self.port
+        }
+    }
+
+    /// The preset that a request starts: the one that ran last, if it is still
+    /// there.
+    pub fn on_demand_preset(&self) -> &Preset {
+        let last = self
+            .presets
+            .iter()
+            .find(|p| Some(&p.name) == self.last_run.as_ref());
+        last.unwrap_or(self.preset())
+    }
+
     /// The selected preset. There is always one; see [`normalised`](Self::normalised).
     pub fn preset(&self) -> &Preset {
         &self.presets[self.selected]
@@ -202,6 +260,7 @@ impl Config {
         };
         Self {
             selected: self.selected.min(presets.len() - 1),
+            downloads_at_once: AtOnce(self.downloads_at_once.0.clamp(1, 8)),
             presets,
             ..self
         }

@@ -220,6 +220,7 @@ mod tests {
             dir: std::env::temp_dir(),
             args: vec!["/d".into(), "/c".into(), script.into()],
             port: 0,
+            public_port: 0,
             model: LocalModel {
                 port: 0,
                 context: 0,

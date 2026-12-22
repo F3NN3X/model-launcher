@@ -117,6 +117,11 @@ impl Launcher {
                 v_flex()
                     .mt(px(12.))
                     .gap(px(2.))
+                    .children(self.in_guide.then(|| {
+                        let here = self.page == Page::Guide;
+                        ui::nav_row("nav-guide", IconName::BookOpen, "Get started", here)
+                            .on_click(cx.listener(|this, _, _, cx| this.show(Page::Guide, cx)))
+                    }))
                     .child(
                         ui::nav_row(
                             "nav-log",
@@ -125,6 +130,15 @@ impl Launcher {
                             self.page == Page::Log,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.show(Page::Log, cx))),
+                    )
+                    .child(
+                        ui::nav_row(
+                            "nav-usage",
+                            IconName::ChartPie,
+                            "Usage",
+                            self.page == Page::Usage,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.show(Page::Usage, cx))),
                     )
                     .child(
                         ui::nav_row(

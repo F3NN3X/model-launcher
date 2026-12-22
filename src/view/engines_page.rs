@@ -251,7 +251,7 @@ impl Launcher {
         )
     }
 
-    fn latest_row(&self, engine: Engine, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn latest_row(&self, engine: Engine, cx: &Context<Self>) -> AnyElement {
         let release = match &self.engines.known[engine as usize].latest {
             None => return ui::row("Newest version", Some("Asking GitHub…".into()), div()),
             Some(Err(why)) => return ui::row("Newest version", Some(why.clone()), div()),

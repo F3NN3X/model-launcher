@@ -1,6 +1,11 @@
 //! Whether a model can run on this PC, judged from its size and name.
 
-use crate::{engine::Engine, jobs::gib, packs};
+use crate::{
+    engine::Engine,
+    jobs::gib,
+    packs,
+    preset::{Choice as _, ContextSize, Kv, Preset},
+};
 
 const GIB: u64 = 1 << 30;
 /// Video memory for Windows, the engine and a context of a useful length.
@@ -123,6 +128,96 @@ pub fn judge(
     Some(verdict)
 }
 
+/// Bytes per token of an uncompressed KV cache, measured with Qwen3.8 27B. Other
+/// models differ, so this only finds what clearly does not fit.
+const KV_BYTES: u64 = 38_000;
+/// The engine itself, besides the model.
+const ENGINE: u64 = GIB;
+/// Video memory that Windows and other apps usually take.
+const DESKTOP: u64 = 2 * GIB;
+
+/// The video memory that a start of `preset` takes at least; `None` where the
+/// engine makes do with what there is, by using RAM or as it fills.
+fn memory_of(preset: &Preset, bytes: u64) -> Option<u64> {
+    let engine = preset.engine;
+    let name = preset.model.to_lowercase().replace('_', "-");
+    if engine != Engine::Ninfer && has_experts(&name) {
+        return None;
+    }
+    let weights = bytes.saturating_sub(table_inside(engine, &name, bytes));
+    if engine == Engine::Basalt {
+        return Some(weights + ENGINE);
+    }
+    let share = match preset.effective_kv() {
+        Kv::Nvfp4 => 0.28,
+        Kv::K8v4 => 0.4,
+        Kv::Int8 | Kv::Fp8 => 0.52,
+        Kv::Fp16 | Kv::Bf16 => 1.,
+    };
+    let kv = (u64::from(preset.context.0) * KV_BYTES) as f64 * share;
+    let vision = if preset.has_vision() { GIB } else { 0 };
+    Some(weights + kv as u64 + vision + ENGINE)
+}
+
+/// Why a start of `preset` will probably fail for lack of video memory. `free`
+/// is what is free now, if no server of this app holds some.
+pub fn shortage(preset: &Preset, bytes: u64, pc: Pc, free: Option<u64>) -> Option<String> {
+    let needed = memory_of(preset, bytes)?;
+    if needed + DESKTOP > pc.vram {
+        return Some(format!(
+            "Needs about {} of video memory with these settings. The card has {}, and Windows uses some of it",
+            gib(needed),
+            gib(pc.vram)
+        ));
+    }
+    let free = free.filter(|free| needed > *free)?;
+    Some(format!(
+        "Needs about {} of video memory, and other apps leave only {} free",
+        gib(needed),
+        gib(free)
+    ))
+}
+
+/// `preset` with settings that fit the card, changed no more than needed: first
+/// a smaller KV cache, then a shorter context.
+pub fn fitted(preset: &Preset, bytes: u64, pc: Pc) -> Preset {
+    let engine = preset.engine;
+    let fits = |p: &Preset| shortage(p, bytes, pc, None).is_none();
+    if fits(preset) {
+        return preset.clone();
+    }
+    let mut contexts: Vec<ContextSize> = ContextSize::options(engine)
+        .iter()
+        .copied()
+        .filter(|context| context.0 <= preset.context.0)
+        .collect();
+    contexts.reverse();
+    let changed = contexts
+        .into_iter()
+        .flat_map(|context| [preset.kv, Kv::K8v4, Kv::Nvfp4].map(|kv| (context, kv)))
+        .map(|(context, kv)| Preset {
+            context,
+            kv,
+            ..preset.clone()
+        })
+        .find(fits);
+    // A shorter one does not help a model that is too large by itself.
+    changed.unwrap_or_else(|| preset.clone())
+}
+
+/// The engine to start with on this PC, and why; `None` if none runs on it.
+pub fn recommended(pc: Option<Pc>, has_cublas: bool) -> Option<(Engine, &'static str)> {
+    let pc = pc?;
+    if has_cublas && card_suits(Engine::Basalt, pc).is_ok() {
+        return Some((Engine::Basalt, "The fastest on RTX 50 cards"));
+    }
+    card_suits(Engine::NinferAll, pc).ok()?;
+    Some((
+        Engine::NinferAll,
+        "Runs on your card without anything else to install",
+    ))
+}
+
 /// Whether the engine runs on the card at all, by its own requirements.
 fn card_suits(engine: Engine, pc: Pc) -> Result<(), &'static str> {
     match engine {
@@ -222,6 +317,61 @@ mod tests {
                 .0,
             Fit::No
         );
+    }
+
+    #[test]
+    fn settings_are_made_to_fit_the_card() {
+        let swift = Preset {
+            engine: Engine::Ninfer,
+            model: "qwen3_8_27b_swift_nvfp4.ninfer".into(),
+            context: ContextSize(160_000),
+            kv: Kv::K8v4,
+            ..Preset::default()
+        };
+        let bytes = 23_719_715_844;
+        // Runs like this, and took 24.4 GiB with a context of 100,000.
+        assert_eq!(fitted(&swift, bytes, RTX_5090), swift);
+        let small = Preset {
+            context: ContextSize(100_000),
+            ..swift.clone()
+        };
+        let needed = memory_of(&small, bytes).unwrap() as f64 / GIB as f64;
+        assert!((needed - 24.4).abs() < 1.2, "{needed}");
+        let busy = shortage(&swift, bytes, RTX_5090, Some(20 * GIB)).unwrap();
+        assert!(busy.contains("other apps"));
+
+        let rtx_4090 = Pc {
+            compute: (8, 9),
+            vram: 24 * GIB,
+            ..RTX_5090
+        };
+        let fork = Preset {
+            engine: Engine::NinferAll,
+            model: "dense-27b-IQ4.ninfer".into(),
+            ..swift
+        };
+        let changed = fitted(&fork, 18 * GIB, rtx_4090);
+        assert!(shortage(&fork, 18 * GIB, rtx_4090, None).is_some());
+        assert!(shortage(&changed, 18 * GIB, rtx_4090, None).is_none());
+        assert_eq!(fitted(&fork, 40 * GIB, rtx_4090), fork);
+        // Kept in RAM where it does not fit.
+        let experts = Preset {
+            model: "Qwen4-35B-A3B.ninfer".into(),
+            ..fork
+        };
+        assert_eq!(shortage(&experts, 40 * GIB, rtx_4090, None), None);
+    }
+
+    #[test]
+    fn the_engine_to_start_with_runs_on_the_card() {
+        let engine = |pc, has_cublas| recommended(pc, has_cublas).map(|(engine, _)| engine);
+        assert_eq!(engine(Some(RTX_5090), true), Some(Engine::Basalt));
+        assert_eq!(engine(Some(RTX_5090), false), Some(Engine::NinferAll));
+        let old = Pc {
+            compute: (5, 2),
+            ..RTX_5090
+        };
+        assert_eq!((engine(Some(old), true), engine(None, true)), (None, None));
     }
 
     #[test]

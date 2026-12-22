@@ -27,7 +27,10 @@ pub struct Launch {
     /// Basalt finds its Python environment from here, ninfer its web page.
     pub dir: PathBuf,
     pub args: Vec<String>,
+    /// The engine's own.
     pub port: u16,
+    /// The one that apps use; another one if the server is started on request.
+    pub public_port: u16,
     /// What the apps that use it are told.
     pub model: LocalModel,
 }
@@ -48,7 +51,8 @@ impl Launch {
             exe,
             dir,
             args,
-            port: config.port,
+            port: config.engine_port(),
+            public_port: config.port,
             model: LocalModel {
                 port: config.port,
                 context: preset.context.0,
@@ -65,6 +69,11 @@ impl Launch {
 
     pub fn url(&self) -> String {
         format!("http://{HOST}:{}", self.port)
+    }
+
+    /// The address for everyone else.
+    pub fn public_url(&self) -> String {
+        format!("http://{HOST}:{}", self.public_port)
     }
 
     /// The command as one line, for the log.
@@ -133,7 +142,7 @@ fn basalt_args(config: &Config, preset: &Preset) -> Vec<String> {
         .pair("--max-running", preset.parallel)
         .pair("--resident-budget-gib", preset.ram_cap_gib)
         .pair("--host", HOST)
-        .pair("--port", config.port)
+        .pair("--port", config.engine_port())
         // clamp max_tokens to the remaining context instead of a 400.
         .flag("--fit-max-tokens")
         // without it the web console's totals reset on every restart.
@@ -166,7 +175,7 @@ fn ninfer_args(config: &Config, preset: &Preset) -> Vec<String> {
         // so agents sharing a system prompt do not evict each other's.
         .pair("--max-shared-prefixes", 16)
         .pair("--host", HOST)
-        .pair("--port", config.port)
+        .pair("--port", config.engine_port())
         .flag("--cors")
         .flag("--preserve-thinking")
         .pair("--max-pending-requests", 50)
@@ -205,9 +214,9 @@ fn is_qwen38(file: &str) -> bool {
         .contains("qwen3_8_27b")
 }
 
-/// Why `preset` cannot be started, in words for the user. `own_port` is the one
-/// the running server holds, which a restart frees.
-pub fn problem(config: &Config, preset: &Preset, own_port: Option<u16>) -> Option<String> {
+/// Why `preset` cannot be started, in words for the user. `own_ports` are those
+/// this app holds, which a restart frees.
+pub fn problem(config: &Config, preset: &Preset, own_ports: &[u16]) -> Option<String> {
     if preset.model.is_empty() {
         return Some("Choose a model for this preset first.".into());
     }
@@ -241,13 +250,13 @@ pub fn problem(config: &Config, preset: &Preset, own_port: Option<u16>) -> Optio
     if engine.is_ninfer() && !loads(engine, &read_head(&model)) {
         return Some(format!("{} {}", preset.model, wrong_version(engine)));
     }
-    if own_port == Some(config.port) {
+    let port = launch.port;
+    if own_ports.contains(&port) {
         return None;
     }
-    system::port_owner(config.port).map(|owner| {
+    system::port_owner(port).map(|owner| {
         format!(
-            "Port {} is already used by {owner}. Stop it first, or change the port in Settings.",
-            config.port
+            "Port {port} is already used by {owner}. Stop it first, or change the port in Settings."
         )
     })
 }
@@ -343,14 +352,14 @@ mod tests {
         };
         let preset = ninfer(Engine::NinferAll, "Qwen4-35B-A3B-HC8.ninfer");
         fs::write(models.join(&preset.model), b"NINFER\0\x04").unwrap();
-        let why = problem(&config, &preset, Some(1)).unwrap();
+        let why = problem(&config, &preset, &[1]).unwrap();
         assert!(why.contains("n-gram table"));
 
         for (table, bytes) in [("IQ4", 1), ("BF16", 9), ("Q8", 5)] {
             let name = format!("Qwen4-35B-A3B-ngram-table-{table}.ninfer");
             fs::write(models.join(name), vec![0; bytes]).unwrap();
         }
-        assert_eq!(problem(&config, &preset, Some(1)), None);
+        assert_eq!(problem(&config, &preset, &[1]), None);
         let line = Launch::new(&config, &preset).args.join(" ");
         assert!(line.contains(r"\models\Qwen4-35B-A3B-ngram-table-BF16.ninfer"));
         assert!(!line.contains("--spec") && !line.contains("--webui"));
@@ -442,7 +451,7 @@ mod tests {
                 model: model.into(),
                 ..Preset::default()
             };
-            problem(&config, &preset, None).unwrap_or_default()
+            problem(&config, &preset, &[]).unwrap_or_default()
         };
         assert!(why("").contains("Choose a model"));
         assert!(why("m.basalt").contains("Basalt was not found"));
@@ -488,7 +497,7 @@ mod tests {
         fs::write(dir.path().join("ninfer-serve.exe"), "").unwrap();
         let why = |head: &[u8]| {
             fs::write(dir.path().join("models/m.ninfer"), head).unwrap();
-            problem(&config, &ninfer(Engine::Ninfer, "m.ninfer"), Some(1))
+            problem(&config, &ninfer(Engine::Ninfer, "m.ninfer"), &[1])
         };
         assert!(
             why(b"NINFER\0\x02rest")

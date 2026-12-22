@@ -220,7 +220,7 @@ impl Launcher {
         let Answer::Here(repos) = &self.hub.repos else {
             return Vec::new();
         };
-        if self.page != Page::Hub || !engine.is_ninfer() {
+        if !matches!(self.page, Page::Hub | Page::Guide) || !engine.is_ninfer() {
             return Vec::new();
         }
         self.matching(repos, cx)
@@ -298,7 +298,7 @@ impl Launcher {
         let Answer::Here(repos) = &self.hub.repos else {
             return Vec::new();
         };
-        if self.page != Page::Hub {
+        if !matches!(self.page, Page::Hub | Page::Guide) {
             return Vec::new();
         }
         // Filtering by it takes all of them, and otherwise those in view do.
