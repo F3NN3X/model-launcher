@@ -8,7 +8,7 @@ use std::{
     io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use crate::{
@@ -390,6 +390,8 @@ impl Traits {
 
 /// What the model file at `path` says; `None` if it says nothing known.
 pub fn traits(path: &Path) -> Option<Traits> {
+    /// The time of a change is only exact to this on some drives.
+    const SETTLED: Duration = Duration::from_secs(2);
     type Seen = HashMap<PathBuf, (u64, Option<SystemTime>, Option<Traits>)>;
     static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
@@ -403,7 +405,11 @@ pub fn traits(path: &Path) -> Option<Traits> {
         return traits.clone();
     }
     let traits = read(path, len);
-    seen.insert(path.into(), (len, changed, traits.clone()));
+    // Another change right after this one could leave the same time.
+    let age = changed.and_then(|at| at.elapsed().ok());
+    if age.is_none_or(|age| age >= SETTLED) {
+        seen.insert(path.into(), (len, changed, traits.clone()));
+    }
     traits
 }
 
@@ -695,6 +701,21 @@ mod tests {
         let adapter = read(gguf::tests::adapter("qwen3"));
         assert!(adapter.adapts(&chat) && !chat.adapts(&chat));
         assert!(!read(gguf::tests::adapter("llama")).adapts(&chat));
+    }
+
+    #[test]
+    fn a_file_replaced_at_the_same_time_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        let now = SystemTime::now();
+        let context = |length| {
+            let bytes = gguf::tests::file("qwen3", &[("context_length", length)]);
+            fs::write(&path, bytes).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(now).unwrap();
+            traits(&path).unwrap().max_context()
+        };
+        assert_eq!((context(8_192), context(16_384)), (8_192, 16_384));
     }
 
     #[test]
