@@ -55,18 +55,17 @@ impl Launcher {
     }
 
     /// The engine to go on with: one that is here, or the one that suits best.
+    /// `None` until this PC is known.
     fn guide_engine(&self, cx: &gpui_kit::App) -> Option<(Engine, &'static str)> {
         let recommended = fit::recommended(self.pc(cx)?, engines::has_cublas());
         let is_here = |engine: &Engine| self.has_engine(*engine);
-        let here = recommended
-            .map(|(engine, _)| engine)
-            .into_iter()
+        let here = std::iter::once(recommended.0)
             .chain(Engine::ALL)
             .find(is_here);
-        here.map(|engine| (engine, "Installed")).or(recommended)
+        Some(here.map_or(recommended, |engine| (engine, "Installed")))
     }
 
-    fn has_engine(&self, engine: Engine) -> bool {
+    pub(super) fn has_engine(&self, engine: Engine) -> bool {
         engines::exe(engine, &self.config.engine_dir(engine)).is_file()
     }
 
@@ -94,14 +93,10 @@ impl Launcher {
             .child(header)
             .child(self.folder_section(cx))
             .children(self.jobs_section(cx));
-        if self.pc(cx).is_none() {
+        let Some((engine, why)) = self.guide_engine(cx) else {
             return page
                 .child(ui::note("Looking at this PC…"))
                 .into_any_element();
-        }
-        let Some((engine, why)) = self.guide_engine(cx) else {
-            let why = "None of the engines runs on this PC. They need an NVIDIA card, a GTX 10 or newer, with a current driver.";
-            return page.child(ui::note(why)).into_any_element();
         };
         let engine_row = if self.has_engine(engine) {
             ui::row(engine.name(), Some("Installed".into()), done())

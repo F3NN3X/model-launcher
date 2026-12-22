@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _, button::Button, clipboard::Clipboard, h_flex,
-    notification::Notification, switch::Switch, v_flex,
+    input::Input, notification::Notification, switch::Switch, v_flex,
 };
 use gpui_kit::{
     AnyElement, Context, Div, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
@@ -13,21 +13,49 @@ use gpui_kit::{
 
 use super::Launcher;
 use crate::{
-    apps::{App, LocalModel, MODEL_ID, State},
+    aider,
+    apps::{App, LocalModel, State},
     claude,
-    config::Config,
+    config::{self, Config},
     launch::Launch,
     server::Status,
     ui,
 };
 
+/// A tool that is told of the model when it is opened.
+#[derive(Clone, Copy)]
+enum Tool {
+    Claude,
+    Aider,
+}
+
+impl Tool {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Aider => "Aider",
+        }
+    }
+
+    fn is_here(self) -> bool {
+        match self {
+            Self::Claude => claude::find().is_some(),
+            Self::Aider => aider::find().is_some(),
+        }
+    }
+}
+
 impl Launcher {
-    /// The running server, or the one Start would run.
-    fn served_model(&self, cx: &gpui_kit::App) -> LocalModel {
-        self.server
-            .read(cx)
-            .launch()
-            .map_or_else(|| self.selected_launch().model, |running| running.model)
+    /// The model to open a tool on: of the selected preset if it runs, or else
+    /// another one that does.
+    fn ready_model(&self, cx: &gpui_kit::App) -> Option<LocalModel> {
+        let running = self.servers.running(cx);
+        let shown = self.shown_server().entity_id();
+        let ready = running.iter().filter(|(server, _)| {
+            matches!(server.read(cx).status(), Status::Ready | Status::Asleep)
+        });
+        let (_, launch) = ready.max_by_key(|(server, _)| server.entity_id() == shown)?;
+        Some(launch.model.clone())
     }
 
     pub(super) fn selected_launch(&self) -> Launch {
@@ -36,15 +64,15 @@ impl Launcher {
 
     /// Read the apps' settings again to show where they stand.
     pub(super) fn check_apps(&mut self, cx: &mut Context<Self>) {
-        let model = self.served_model(cx);
-        self.app_states = App::ALL.map(|app| app.state(&model));
+        let models = self.local_models(None, cx);
+        self.app_states = App::ALL.map(|app| app.state(&models));
         cx.notify();
     }
 
-    /// Point every app that is switched on at `model`, and say what changed.
+    /// Give every app that is switched on the `models`, and say what changed.
     pub(super) fn update_apps(
         &mut self,
-        model: LocalModel,
+        models: Vec<LocalModel>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -53,7 +81,7 @@ impl Launcher {
             if self.config.skipped_apps.contains(&app) {
                 continue;
             }
-            match app.update(&model) {
+            match app.update(&models) {
                 Ok(true) => changed.push(app),
                 Ok(false) => {}
                 Err(err) => window.push_notification(
@@ -63,31 +91,114 @@ impl Launcher {
             }
         }
         if !changed.is_empty() {
-            window.push_notification(Notification::success(updated_message(&changed)), cx);
+            let note = updated_message(&changed, &models);
+            window.push_notification(Notification::success(note), cx);
         }
     }
 
+    /// Serve every model under the name in the field from now on. A running
+    /// server has to start again for it, so that is asked first.
+    pub(super) fn ask_new_model_id(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.fields.model_id.read(cx).value().trim().to_string();
+        if id == self.config.model_id {
+            return;
+        }
+        if !config::is_model_id(&id) {
+            let note = "Use up to 64 letters, digits and . _ - : / in the model id, starting with a letter or digit";
+            return window.push_notification(Notification::error(note), cx);
+        }
+        if self.main_server().read(cx).launch().is_none() {
+            return self.use_model_id(id, window, cx);
+        }
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (view, id) = (view.clone(), id.clone());
+            alert
+                .title(format!("Serve models as “{id}”?"))
+                .description("The server is started again, which ends the requests under way. Then the apps are updated.")
+                .show_cancel(true)
+                .ok_text("Change and restart")
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |view, cx| view.use_model_id(id.clone(), window, cx));
+                    true
+                })
+        });
+    }
+
+    fn use_model_id(&mut self, model_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let config = Config {
+            model_id,
+            ..self.config.clone()
+        };
+        self.set_config(config, cx);
+        let running = self
+            .main_server()
+            .read(cx)
+            .launch()
+            .map(|l| l.preset.clone());
+        match running {
+            // Which also updates the apps.
+            Some(name) => {
+                let preset = self.config.presets.iter().find(|p| p.name == name);
+                let preset = preset.unwrap_or(self.config.preset()).clone();
+                self.start_preset(&preset, window, cx);
+            }
+            None => {
+                self.update_apps(self.local_models(None, cx), window, cx);
+                self.sync_on_demand(cx);
+            }
+        }
+        self.check_apps(cx);
+    }
+
     pub(super) fn apps_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let model = self.served_model(cx);
-        let address = format!("http://{}:{}/v1", crate::launch::HOST, model.port);
+        let address = format!("http://{}:{}/v1", crate::launch::HOST, self.config.port);
         let copied = |id: &'static str, value: String| {
             h_flex()
                 .gap(px(4.))
                 .child(ui::description(value.clone()))
                 .child(Clipboard::new(id).value(value).tooltip("Copy"))
         };
-        let server = ui::card([
-            ui::row(
-                "Model id",
-                Some("The same for every preset, so apps never need another one".into()),
-                copied("copy-model-id", MODEL_ID.into()),
-            ),
-            ui::row(
-                "Address",
-                Some("For any other app that takes an OpenAI-compatible server".into()),
-                copied("copy-address", address),
-            ),
-        ]);
+        let server =
+            ui::card([
+                ui::row(
+                    "Model id",
+                    Some(
+                        "The name of whichever preset runs. One can have its own instead, under More settings"
+                            .into(),
+                    ),
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(200.))
+                                .child(Input::new(&self.fields.model_id).aria_label("Model id")),
+                        )
+                        .child(
+                            Button::new("use-model-id")
+                                .label("Change")
+                                .accessibility_label("Change the model id")
+                                .outline()
+                                .disabled(
+                                    self.fields.model_id.read(cx).value().trim()
+                                        == self.config.model_id,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ask_new_model_id(window, cx)
+                                })),
+                        )
+                        .child(
+                            Clipboard::new("copy-model-id")
+                                .value(self.config.model_id.clone())
+                                .tooltip("Copy"),
+                        ),
+                ),
+                ui::row(
+                    "Address",
+                    Some("For any other app that takes an OpenAI-compatible server".into()),
+                    copied("copy-address", address),
+                ),
+            ]);
 
         let rows: Vec<_> = App::ALL
             .into_iter()
@@ -114,68 +225,76 @@ impl Launcher {
                     .small()
                     .disabled(!outdated)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let model = this.served_model(cx);
-                        this.update_apps(model, window, cx);
+                        let models = this.local_models(None, cx);
+                        this.update_apps(models, window, cx);
                         this.check_apps(cx);
                     })),
             ))
             .child(ui::section("Server", None, server))
             .child(ui::section("Kept up to date", None, ui::card(rows)))
-            .child(ui::section("Claude Code", None, self.claude_card(cx)))
+            .child(ui::section(
+                "Open on the model",
+                Some("In a window of its own; their settings stay as they are"),
+                self.tools_card(cx),
+            ))
             .child(ui::section("Follow by themselves", None, follow))
             .into_any_element()
     }
 
-    /// Opening Claude Code on the model, without changing its settings.
-    fn claude_card(&self, cx: &mut Context<Self>) -> Div {
-        let found = claude::find().is_some();
-        let ready = matches!(
-            self.server.read(cx).status(),
-            Status::Ready | Status::Asleep
-        );
-        let folder = self
-            .config
-            .claude_folder
-            .as_ref()
-            .filter(|dir| dir.is_dir());
-        let about: SharedString = match folder {
-            _ if !found => "Not found on this computer".into(),
-            _ if !ready => "Start the server to open it on the model".into(),
-            Some(dir) => format!(
-                "Uses the model in that window only. Last in {}",
-                dir.display()
-            )
-            .into(),
-            None => "Uses the model in that window only; your own login stays as it is".into(),
-        };
-        let again =
-            folder.cloned().map(|dir| {
-                Button::new("claude-again")
+    /// Opening tools for the console on the model, without changing their settings.
+    fn tools_card(&self, cx: &mut Context<Self>) -> Div {
+        let model = self.ready_model(cx);
+        let ready = model.is_some();
+        let folder = self.config.claude_folder.as_ref();
+        let folder = folder.filter(|dir| dir.is_dir());
+        let rows = [Tool::Claude, Tool::Aider].map(|tool| {
+            let (name, found) = (tool.name(), tool.is_here());
+            let about: SharedString = match (&model, folder) {
+                _ if !found => "Not found on this computer".into(),
+                (None, _) => "Start the server to open it on the model".into(),
+                (Some(model), Some(dir)) => {
+                    format!("On {}. Last in {}", model.id, dir.display()).into()
+                }
+                (Some(model), None) => format!("On {}", model.id).into(),
+            };
+            let again = folder.cloned().map(|dir| {
+                Button::new(("tool-again", tool as usize))
                     .label("Open")
-                    .accessibility_label("Open Claude Code in the last folder")
+                    .accessibility_label(format!("Open {name} in the last folder"))
                     .outline()
                     .small()
                     .disabled(!ready || !found)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_claude(dir.clone(), window, cx)
+                        this.open_tool(tool, dir.clone(), window, cx)
                     }))
             });
-        let pick = Button::new("claude-pick")
-            .label("Open in a folder…")
-            .accessibility_label("Open Claude Code in a folder")
-            .outline()
-            .small()
-            .disabled(!ready || !found)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.pick_folder(None, window, cx, Self::open_claude);
-            }));
-        let buttons = h_flex().gap(px(8.)).children(again).child(pick);
-        ui::card([ui::row("Claude Code", Some(about), buttons)])
+            let pick = Button::new(("tool-pick", tool as usize))
+                .label("Open in a folder…")
+                .accessibility_label(format!("Open {name} in a folder"))
+                .outline()
+                .small()
+                .disabled(!ready || !found)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_folder(None, window, cx, move |this, dir, window, cx| {
+                        this.open_tool(tool, dir, window, cx)
+                    });
+                }));
+            let buttons = h_flex().gap(px(8.)).children(again).child(pick);
+            ui::row(name, Some(about), buttons)
+        });
+        ui::card(rows)
     }
 
-    fn open_claude(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(err) = claude::open(&dir, &self.served_model(cx)) {
-            let note = format!("Claude Code was not opened: {err:#}");
+    fn open_tool(&mut self, tool: Tool, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.ready_model(cx) else {
+            return;
+        };
+        let opened = match tool {
+            Tool::Claude => claude::open(&dir, &model),
+            Tool::Aider => aider::open(&dir, &model),
+        };
+        if let Err(err) = opened {
+            let note = format!("{} was not opened: {err:#}", tool.name());
             return window.push_notification(Notification::error(note), cx);
         }
         let config = Config {
@@ -188,12 +307,15 @@ impl Launcher {
     fn app_row(&self, app: App, state: &State, cx: &mut Context<Self>) -> AnyElement {
         let on = !self.config.skipped_apps.contains(&app);
         let about: SharedString = match (state, on) {
-            (State::NotFound, _) => "No settings file found".into(),
+            (State::NotFound, _) => "Not found on this computer".into(),
             (State::Unreadable(why), _) => format!("Cannot be updated: {why}").into(),
             (_, false) => "Left as it is".into(),
             (State::Outdated, true) => "Updated at the next start".into(),
             (State::Current, true) if app == App::Zed => {
                 "Up to date. Zed asks for a key once; any text works".into()
+            }
+            (State::Current, true) if app == App::Cline => {
+                "Up to date. Pick “Local server” as its provider once".into()
             }
             (State::Current, true) => "Up to date".into(),
         };
@@ -211,7 +333,7 @@ impl Launcher {
     }
 }
 
-fn updated_message(changed: &[App]) -> String {
+fn updated_message(changed: &[App], models: &[LocalModel]) -> String {
     let names: Vec<_> = changed.iter().map(|app| app.name()).collect();
     let names = match names.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
@@ -223,5 +345,9 @@ fn updated_message(changed: &[App]) -> String {
     } else {
         ""
     };
-    format!("Updated {names} for {MODEL_ID}{restart}.")
+    let what = match models {
+        [only] => only.id.clone(),
+        several => format!("{} models", several.len()),
+    };
+    format!("Updated {names} for {what}{restart}.")
 }

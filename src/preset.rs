@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::{bench::Speed, engine::Engine, family::Traits, packs};
+use crate::{advice::Sampling, bench::Speed, engine::Engine, family::Traits, packs, remote};
 
 /// A setting picked from a fixed list, which depends on the engine.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -40,6 +40,16 @@ impl Choice for ContextSize {
                 Self(524_288),
                 Self(NATIVE_CONTEXT),
             ],
+            Engine::LlamaCpp | Engine::Other => &[
+                Self(8_192),
+                Self(16_384),
+                Self(32_768),
+                Self(65_536),
+                Self(131_072),
+                Self(262_144),
+                Self(524_288),
+                Self(NATIVE_CONTEXT),
+            ],
             _ => &[
                 Self(32_000),
                 Self(64_000),
@@ -53,7 +63,7 @@ impl Choice for ContextSize {
 
     fn offered(engine: Engine, traits: &Traits) -> Vec<Self> {
         let mut sizes = Self::options(engine).to_vec();
-        if engine == Engine::Basalt {
+        if !engine.is_ninfer() && engine != Engine::Other {
             sizes.retain(|size| size.0 <= traits.max_context());
         }
         sizes
@@ -61,6 +71,8 @@ impl Choice for ContextSize {
 
     fn label(self) -> &'static str {
         match self.0 {
+            8_192 => "8,192",
+            16_384 => "16,384",
             32_000 => "32,000",
             32_768 => "32,768",
             64_000 => "64,000",
@@ -77,8 +89,15 @@ impl Choice for ContextSize {
         }
     }
 
-    fn about(self, _: Engine) -> &'static str {
+    fn about(self, engine: Engine) -> &'static str {
         match self.0 {
+            _ if engine == Engine::Other => {
+                "Tokens. What apps are told; the server has its own setting"
+            }
+            131_072.. if engine == Engine::LlamaCpp => {
+                "Tokens. All the memory for it is taken at the start"
+            }
+            8_192 | 16_384 => "Tokens. For short chats; too short for coding tools",
             32_000 | 32_768 => "Tokens. For chats; too short for coding tools",
             64_000 | 65_536 => "Tokens. For chats and short coding sessions",
             100_000 => "Tokens. Leaves room for the bf16 KV cache",
@@ -88,7 +107,7 @@ impl Choice for ContextSize {
             262_000 => "Tokens. The most ninfer takes; best with the nvfp4 KV cache",
             262_144 => "Tokens. Enough for long sessions; memory is only used as it fills",
             524_288 => "Tokens",
-            NATIVE_CONTEXT => "Tokens. The most Basalt takes; always uses the smallest KV cache",
+            NATIVE_CONTEXT => "Tokens. The most there is; Basalt then uses the smallest KV cache",
             _ => "Tokens, as set in config.toml",
         }
     }
@@ -104,21 +123,39 @@ pub enum Kv {
     K8v4,
     Fp8,
     Bf16,
+    /// llama.cpp's.
+    F16,
+    Q8,
+    Q4,
     /// Left to Basalt, for models this app knows nothing about.
     Auto,
+}
+
+impl Kv {
+    /// Its size as a part of an uncompressed one.
+    pub fn share(self) -> f64 {
+        match self {
+            Self::Nvfp4 | Self::Q4 => 0.28,
+            Self::K8v4 => 0.4,
+            Self::Int8 | Self::Fp8 => 0.52,
+            Self::Q8 => 0.53,
+            Self::Fp16 | Self::Bf16 | Self::F16 | Self::Auto => 1.,
+        }
+    }
 }
 
 impl Choice for Kv {
     fn options(engine: Engine) -> &'static [Self] {
         match engine {
             Engine::Basalt => &[Self::Nvfp4, Self::Int8, Self::Fp16, Self::K8v4],
+            Engine::LlamaCpp => &[Self::Q8, Self::F16, Self::Q4],
             _ => &[Self::K8v4, Self::Nvfp4, Self::Fp8, Self::Int8, Self::Bf16],
         }
     }
 
     fn offered(engine: Engine, traits: &Traits) -> Vec<Self> {
         match engine {
-            Engine::Basalt => traits.kvs().to_vec(),
+            Engine::Basalt | Engine::LlamaCpp => traits.kvs().to_vec(),
             _ => Self::options(engine).to_vec(),
         }
     }
@@ -131,6 +168,9 @@ impl Choice for Kv {
             Self::K8v4 => "k8v4",
             Self::Fp8 => "fp8",
             Self::Bf16 => "bf16",
+            Self::F16 => "f16",
+            Self::Q8 => "q8_0",
+            Self::Q4 => "q4_0",
             Self::Auto => "Automatic",
         }
     }
@@ -150,6 +190,9 @@ impl Choice for Kv {
             (Self::K8v4, _) => "More exact than nvfp4 for a little more memory",
             (Self::Fp8, Engine::Basalt) => "8-bit floats; as good as the model needs",
             (Self::Fp8, _) => "8-bit floats for keys and values",
+            (Self::F16, _) => "The most exact, and the largest",
+            (Self::Q8, _) => "Half the memory for a tiny quality cost",
+            (Self::Q4, _) => "Smallest; long conversations can get worse",
             (Self::Auto, _) => "Basalt picks it",
             (Self::Bf16, _) => "Uncompressed; above 150,000 tokens nvfp4 is used instead",
         }
@@ -179,6 +222,7 @@ impl Choice for Vision {
     fn about(self, engine: Engine) -> &'static str {
         match (self, engine) {
             (Self::Dynamic, Engine::Basalt) => "Uses video memory only while it reads an image",
+            (_, Engine::Other) => "What apps are told; the server has its own setting",
             (Self::Dynamic, _) => "Takes about 1 GB of video memory all the time",
             (Self::Off, _) => "Requests with images are refused",
         }
@@ -192,6 +236,8 @@ pub enum Drafter {
     Dflash2,
     Mtp,
     Off,
+    /// A model in a file of its own, for llama.cpp.
+    File,
     /// The one that Basalt uses for the model.
     Own,
 }
@@ -200,13 +246,14 @@ impl Choice for Drafter {
     fn options(engine: Engine) -> &'static [Self] {
         match engine {
             Engine::Basalt => &[Self::Dflash2, Self::Mtp, Self::Off],
+            Engine::LlamaCpp => &[Self::File, Self::Off, Self::Mtp],
             _ => &[Self::Mtp, Self::Dflash2],
         }
     }
 
     fn offered(engine: Engine, traits: &Traits) -> Vec<Self> {
         match engine {
-            Engine::Basalt => traits.drafters(),
+            Engine::Basalt | Engine::LlamaCpp => traits.drafters(),
             _ => Self::options(engine).to_vec(),
         }
     }
@@ -216,6 +263,7 @@ impl Choice for Drafter {
             Self::Dflash2 => "DFlash 2",
             Self::Mtp => "MTP",
             Self::Off => "Off",
+            Self::File => "Draft model",
             Self::Own => "The model's own",
         }
     }
@@ -226,7 +274,10 @@ impl Choice for Drafter {
             (Self::Dflash2, Engine::Basalt) => "Fastest, most of all on code, JSON and tool calls",
             (Self::Dflash2, _) => "Faster when much of the prompt is cached",
             (Self::Mtp, Engine::Basalt) => "Faster than no drafting, slower than DFlash 2",
+            (Self::File, _) => "Fastest; the draft model that is here takes some video memory",
+            (Self::Mtp, Engine::LlamaCpp) => "Guesses tokens ahead with layers of the model",
             (Self::Mtp, _) => "Works with every model",
+            (Self::Off, Engine::LlamaCpp) => "One token at a time",
             (Self::Off, _) => "One token at a time; the slowest",
         }
     }
@@ -309,6 +360,19 @@ pub struct Preset {
     pub parallel: u32,
     /// Added to the engine's command as they are.
     pub extra_options: String,
+    /// A name of its own to be served as, beside the other presets. Without one
+    /// it has the name they share, of which one runs at a time.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub own_id: String,
+    /// Where the server is, for [`Engine::Other`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub server: String,
+    /// A chat template to use for the model's own; see `advice::template`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// How the next token is picked if an app does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<Sampling>,
     /// What the last speed test found. Last, as a table has to be in TOML.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<Speed>,
@@ -330,6 +394,10 @@ impl Default for Preset {
             idle_unload_secs: IdleUnload(0),
             parallel: 2,
             extra_options: String::new(),
+            own_id: String::new(),
+            server: String::new(),
+            template: None,
+            sampling: None,
             speed: None,
         }
     }
@@ -340,17 +408,42 @@ impl Preset {
     /// its settings then start from that engine's defaults.
     pub fn with_model(self, engine: Engine, model: String) -> Self {
         if engine == self.engine {
-            return Self { model, ..self };
+            let is_same = model == self.model;
+            return Self {
+                model,
+                // These were for the other model.
+                template: self.template.filter(|_| is_same),
+                sampling: self.sampling.filter(|_| is_same),
+                ..self
+            };
         }
         let fresh = Self {
             name: self.name,
             parallel: self.parallel,
+            own_id: self.own_id,
             engine,
             model,
             ..Self::default()
         };
-        if !engine.is_ninfer() {
-            return fresh;
+        match engine {
+            Engine::Basalt => return fresh,
+            Engine::LlamaCpp => {
+                return Self {
+                    context: ContextSize(32_768),
+                    kv: Kv::Q8,
+                    drafter: Drafter::Off,
+                    ..fresh
+                };
+            }
+            Engine::Other => {
+                return Self {
+                    context: ContextSize(32_768),
+                    vision: Vision::Off,
+                    drafter: Drafter::Off,
+                    ..fresh
+                };
+            }
+            Engine::Ninfer | Engine::NinferAll => {}
         }
         Self {
             context: ContextSize(160_000),
@@ -365,6 +458,7 @@ impl Preset {
     pub fn settings_id(&self) -> String {
         let bare = Self {
             name: String::new(),
+            own_id: String::new(),
             speed: None,
             ..self.clone()
         };
@@ -380,6 +474,9 @@ impl Preset {
         } else {
             "text only"
         };
+        if self.engine == Engine::Other {
+            return [self.context.label(), vision, &self.place()].join(" · ");
+        }
         let mut parts = vec![self.context.label(), self.effective_kv().label()];
         // NInfer-all picks its own drafting.
         if self.engine != Engine::NinferAll {
@@ -389,12 +486,21 @@ impl Preset {
         parts.join(" · ")
     }
 
+    /// The computer and port of its server, without the rest of the address.
+    pub fn place(&self) -> String {
+        match remote::parse(&self.server) {
+            Ok((host, port)) => format!("{host}:{port}"),
+            Err(_) => "no address".into(),
+        }
+    }
+
     /// The KV format used: a 1M context keeps every expert on the card only
     /// with nvfp4, and bf16 does not fit beside a long one.
     pub fn effective_kv(&self) -> Kv {
         let too_large = self.kv == Kv::Bf16 && self.context.0 > BF16_CONTEXT;
         let is_small = matches!(self.kv, Kv::Fp8 | Kv::Auto);
-        if self.context.0 >= NATIVE_CONTEXT && !is_small || too_large {
+        let is_forced = self.engine != Engine::LlamaCpp && self.context.0 >= NATIVE_CONTEXT;
+        if is_forced && !is_small || too_large {
             Kv::Nvfp4
         } else {
             self.kv

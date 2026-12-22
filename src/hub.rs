@@ -3,6 +3,7 @@
 
 use std::{
     cmp::Reverse,
+    collections::HashMap,
     io::Read,
     sync::{
         LazyLock, PoisonError, RwLock,
@@ -28,7 +29,7 @@ use crate::{
     engine::Engine,
     launch::HEAD,
     packs,
-    transfer::{Permanent, Wanted},
+    transfer::{Part, Permanent, Wanted},
 };
 
 /// Far more than there are, in case the answer never ends.
@@ -160,7 +161,7 @@ impl Repo {
     fn suits(&self, engine: Engine) -> bool {
         let fork = "ninfer-all";
         let is_fork = self.id.to_lowercase().contains(fork) || self.tags.iter().any(|t| t == fork);
-        (engine == Engine::Basalt || is_fork == (engine == Engine::NinferAll))
+        (!engine.is_ninfer() || is_fork == (engine == Engine::NinferAll))
             && self
                 .siblings
                 .iter()
@@ -199,22 +200,33 @@ impl Repo {
     }
 }
 
-/// Every model for `engine`, in the order `sort` asks for.
-pub fn list(engine: Engine, sort: Sort) -> Result<Vec<Repo>> {
+/// The models for `engine`, in the order `sort` asks for. There are far too many
+/// `.gguf` ones to load, so those are the first ones whose names hold `text`.
+pub fn list(engine: Engine, sort: Sort, text: &str) -> Result<Vec<Repo>> {
+    let is_huge = engine == Engine::LlamaCpp;
+    let kind = match engine {
+        // Leaves out those for pictures and the like.
+        Engine::LlamaCpp => "gguf,conversational",
+        _ => engine.extension(),
+    };
     let first = || {
         let request = AGENT
             .get(format!("{SITE}/api/models"))
-            .query("filter", engine.extension())
+            .query("filter", kind)
             .query("sort", sort.key())
             .query("direction", "-1")
             .query("limit", "1000");
+        let request = match text {
+            "" => request,
+            text => request.query("search", text),
+        };
         FIELDS
             .iter()
             .fold(request, |request, field| request.query("expand[]", field))
     };
     let mut repos = Vec::new();
     let mut answer = call(first).context("ask Hugging Face")?;
-    for _ in 0..MAX_PAGES {
+    for _ in 0..if is_huge { 1 } else { MAX_PAGES } {
         let next = answer
             .headers()
             .get("link")
@@ -286,20 +298,69 @@ fn requests_left(limit: &str) -> u32 {
 fn read_files(engine: Engine, repo: &str, json: impl Read) -> Result<Vec<Wanted>> {
     let entries: Vec<Entry> =
         serde_json::from_reader(json).context("read Hugging Face's answer")?;
+    let by_path: HashMap<&str, &Entry> = entries.iter().map(|e| (e.path.as_str(), e)).collect();
+    let part = |path: &String| {
+        let entry = by_path.get(path.as_str())?;
+        Some(Part {
+            bytes: entry.size,
+            sha256: entry.lfs.as_ref()?.oid.clone(),
+        })
+    };
     Ok(entries
-        .into_iter()
+        .iter()
         .filter(|entry| packs::is_for(engine, &entry.path))
         .filter_map(|entry| {
+            let Part { bytes, sha256 } = part(&entry.path)?;
+            // One that lacks a part is of no use.
+            let later = packs::later_parts(&entry.path);
             Some(Wanted {
                 repo: repo.into(),
                 file: packs::local_name(repo, &entry.path)?,
-                path: entry.path,
-                bytes: entry.size,
-                sha256: entry.lfs?.oid,
+                path: entry.path.clone(),
+                bytes,
+                sha256,
                 replaces: false,
+                later: later.iter().map(part).collect::<Option<_>>()?,
             })
         })
         .collect())
+}
+
+/// Whether `text` is the name of a repository, and nothing that would lead
+/// elsewhere.
+pub fn is_repo(text: &str) -> bool {
+    let is_plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    };
+    text.split_once('/')
+        .is_some_and(|(owner, name)| is_plain(owner) && is_plain(name))
+}
+
+/// What Hugging Face knows about `repo`, as JSON.
+pub fn about(repo: &str) -> Result<String> {
+    let answer = call(|| AGENT.get(format!("{SITE}/api/models/{repo}")));
+    read_text(answer.context("ask Hugging Face")?)
+}
+
+/// A short text file of `repo`; `None` without it, or if it is not open to all.
+pub fn small_file(repo: &str, file: &str) -> Result<Option<String>> {
+    match call(|| AGENT.get(format!("{SITE}/{repo}/resolve/main/{file}"))) {
+        Ok(answer) => read_text(answer).map(Some),
+        Err(ureq::Error::StatusCode(401 | 403 | 404)) => Ok(None),
+        Err(err) => Err(err).context("ask Hugging Face"),
+    }
+}
+
+fn read_text(answer: Response<Body>) -> Result<String> {
+    const LONGEST: u64 = 8 << 20;
+    let mut text = String::new();
+    let body = answer.into_body().into_reader();
+    body.take(LONGEST).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// The start of a file, which tells its format.
@@ -412,6 +473,14 @@ mod tests {
     }
 
     #[test]
+    fn only_names_of_repositories_are_asked_for() {
+        assert!(is_repo("Qwen/Qwen3.8-27B"));
+        for bad in ["Qwen", "a/b/c", "../b", "a/b?x", "a/", "a/b c"] {
+            assert!(!is_repo(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn the_requests_left_are_read() {
         assert_eq!(requests_left("\"api\";r=49;t=109"), 49);
         assert_eq!(requests_left("other"), u32::MAX);
@@ -435,7 +504,25 @@ mod tests {
                 bytes: 99,
                 sha256: "ab".into(),
                 replaces: false,
+                later: Vec::new(),
             }]
         );
+    }
+
+    #[test]
+    fn a_model_in_parts_is_listed_once_and_only_whole() {
+        let entry = |path: &str, size: u64| {
+            format!(r#"{{"path": "{path}", "size": {size}, "lfs": {{"oid": "{size}"}}}}"#)
+        };
+        let json = format!(
+            "[{},{},{}]",
+            entry("Q4/M-Q4-00001-of-00002.gguf", 20),
+            entry("Q4/M-Q4-00002-of-00002.gguf", 5),
+            entry("Q8/M-Q8-00001-of-00002.gguf", 40),
+        );
+        let files = read_files(Engine::LlamaCpp, "o/r", json.as_bytes()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].size(), files[0].later.len()), (25, 1));
+        assert_eq!(files[0].file, "M-Q4-00001-of-00002.gguf");
     }
 }

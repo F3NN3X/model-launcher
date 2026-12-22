@@ -14,13 +14,18 @@ use crate::{
     engine::Engine,
     launch::Launch,
     process::{Event, Process},
-    usage::{self, Request},
+    remote,
+    usage::{self, Reader, Request},
 };
 
 /// ninfer logs its speed every five seconds while it answers.
 const SPEED_LIFE: Duration = Duration::from_secs(6);
 const LOG_LINES: usize = 5_000;
 const POLL: Duration = Duration::from_secs(1);
+/// How often to ask a server elsewhere whether it is still there, and how often
+/// it may give no answer.
+const REMOTE_POLL: Duration = Duration::from_secs(5);
+const REMOTE_MISSES: u32 = 3;
 /// Closing the engine takes a few seconds; after this it is ended by force.
 const STOP_LIMIT: Duration = Duration::from_secs(30);
 /// A server that ends by itself again this soon is not started another time.
@@ -44,13 +49,15 @@ pub enum Status {
 /// What to do once the running server is gone.
 enum Then {
     Nothing,
-    Start(Launch),
-    Quit,
+    Start(Box<Launch>),
 }
 
 struct Running {
     launch: Launch,
-    process: Process,
+    /// None for a server elsewhere, which this app only uses.
+    process: Option<Process>,
+    /// Questions in a row that such a one did not answer.
+    missed: u32,
     then: Then,
     /// It has answered, so its settings work.
     was_ready: bool,
@@ -69,6 +76,7 @@ pub struct Server {
     crash: Option<String>,
     /// Requests that were done since they were last asked for.
     done: Vec<Request>,
+    reader: Reader,
     log: VecDeque<SharedString>,
     /// The log's scroll position; it follows the end until scrolled up.
     log_list: ListState,
@@ -84,6 +92,7 @@ impl Server {
             speed: None,
             crash: None,
             done: Vec::new(),
+            reader: Reader::default(),
             log: VecDeque::new(),
             log_list,
         }
@@ -148,11 +157,15 @@ impl Server {
 
     fn spawn(&mut self, launch: Launch, after_crash: Option<Instant>, cx: &mut Context<Self>) {
         let name = launch.engine.name();
+        self.reader = Reader::default();
         self.push_line(launch.command_line());
         let (events, received) = async_channel::unbounded();
-        let process = match Process::spawn(&launch, events) {
-            Ok(process) => process,
-            Err(err) => return self.refuse(format!("{name} could not be started: {err}"), cx),
+        let process = match launch.remote {
+            Some(_) => None,
+            None => match Process::spawn(&launch, events) {
+                Ok(process) => Some(process),
+                Err(err) => return self.refuse(format!("{name} could not be started: {err}"), cx),
+            },
         };
         cx.spawn(async move |this, cx| {
             while let Ok(event) = received.recv().await {
@@ -175,9 +188,13 @@ impl Server {
         .detach();
         self.status = Status::Starting(None);
         self.running = Some(Running {
-            _health: watch_health(launch.url(), launch.engine, cx),
+            _health: match &launch.remote {
+                Some(remote) => watch_remote(launch.url(), remote.key.clone(), cx),
+                None => watch_health(launch.url(), launch.engine, cx),
+            },
             launch,
             process,
+            missed: 0,
             then: Then::Nothing,
             was_ready: false,
             after_crash,
@@ -192,14 +209,7 @@ impl Server {
 
     /// Stop the running server and start `launch` in its place.
     pub fn restart(&mut self, launch: Launch, cx: &mut Context<Self>) {
-        self.stop_then(Then::Start(launch), cx);
-    }
-
-    pub fn stop_and_quit(&mut self, cx: &mut Context<Self>) {
-        if self.running.is_none() {
-            return cx.quit();
-        }
-        self.stop_then(Then::Quit, cx);
+        self.stop_then(Then::Start(launch.into()), cx);
     }
 
     fn stop_then(&mut self, then: Then, cx: &mut Context<Self>) {
@@ -208,6 +218,11 @@ impl Server {
         };
         running.then = then;
         cx.notify();
+        let Some(process) = &running.process else {
+            // It stays as it is, only unused from now on.
+            self.status = Status::Stopping;
+            return self.on_exit(None, cx);
+        };
         if self.status == Status::Stopping {
             return;
         }
@@ -216,11 +231,11 @@ impl Server {
         // Basalt finishes loading before it notices Ctrl+C (18 s measured), and
         // no engine has work to save yet.
         if loading {
-            running.process.kill();
+            process.kill();
             return;
         }
-        if let Err(err) = running.process.interrupt() {
-            running.process.kill();
+        if let Err(err) = process.interrupt() {
+            process.kill();
             self.push_line(format!("[launcher] ended by force: {err}"));
             return;
         }
@@ -228,8 +243,8 @@ impl Server {
         running._stop_limit = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(STOP_LIMIT).await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(running) = &this.running {
-                    running.process.kill();
+                if let Some(process) = this.running.as_ref().and_then(|r| r.process.as_ref()) {
+                    process.kill();
                     this.push_line("[launcher] did not stop in time; ended by force".into());
                     cx.notify();
                 }
@@ -240,10 +255,10 @@ impl Server {
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Line(line) => {
-                if let Some(speed) = ninfer_speed(&line) {
+                if let Some(speed) = ninfer_speed(&line).or_else(|| usage::llama_speed(&line)) {
                     self.speed = Some((speed, Instant::now()));
                 }
-                self.done.extend(usage::read_line(&line));
+                self.done.extend(self.reader.read(&line));
                 self.push_line(line);
             }
             Event::Exited(code) => self.on_exit(code, cx),
@@ -269,8 +284,32 @@ impl Server {
         }
         match running.then {
             Then::Nothing => {}
-            Then::Start(launch) => self.start(launch, cx),
-            Then::Quit => cx.quit(),
+            Then::Start(launch) => self.start(*launch, cx),
+        }
+    }
+
+    /// What a server elsewhere said to being asked for its models.
+    fn on_remote(&mut self, answer: Result<(), String>, cx: &mut Context<Self>) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        let why = match answer {
+            Ok(()) => {
+                running.missed = 0;
+                running.was_ready = true;
+                if self.status != Status::Ready {
+                    self.status = Status::Ready;
+                    cx.notify();
+                }
+                return;
+            }
+            Err(why) => why,
+        };
+        running.missed += 1;
+        if !running.was_ready || running.missed >= REMOTE_MISSES {
+            self.running = None;
+            self.push_line(format!("[launcher] {why}"));
+            self.refuse(why, cx);
         }
     }
 
@@ -284,14 +323,20 @@ impl Server {
             let (_, error) = line
                 .split_once("error: ")
                 .or_else(|| line.split_once(" FATAL "))
-                .or_else(|| line.split_once(" ERROR "))?;
-            Some(error.trim()).filter(|error| !error.is_empty())
+                .or_else(|| line.split_once(" ERROR "))
+                .or_else(|| line.split_once(" E "))?;
+            // llama.cpp's last one only says that it ends.
+            Some(error.trim())
+                .filter(|error| !error.is_empty() && !error.contains("exiting due to"))
         });
         let code = code.map_or(String::new(), |code| format!(" (exit code {code})"));
         match error {
             Some(error) if was_ready => {
                 format!("{name} stopped by itself{code}. Its last error was: {error}")
             }
+            Some(error) if error.contains("failed to load draft model") => format!(
+                "{name} cannot use this draft model. Get another one, or turn Drafting off under More settings"
+            ),
             Some(error) => format!("{name} stopped: {error}"),
             None => format!("{name} stopped by itself{code}"),
         }
@@ -428,6 +473,27 @@ fn watch_health(url: String, engine: Engine, cx: &mut Context<Server>) -> Task<(
     })
 }
 
+fn watch_remote(address: String, key: Option<String>, cx: &mut Context<Server>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        loop {
+            let (address, key) = (address.clone(), key.clone());
+            let answer = cx
+                .background_spawn(async move {
+                    let models = remote::models(&address, key.as_deref());
+                    models.map(|_| ()).map_err(|err| format!("{err:#}"))
+                })
+                .await;
+            if this
+                .update(cx, |this, cx| this.on_remote(answer, cx))
+                .is_err()
+            {
+                return;
+            }
+            cx.background_executor().timer(REMOTE_POLL).await;
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +550,8 @@ mod tests {
             reason(&server, Engine::Basalt),
             "Basalt stopped: not enough VRAM"
         );
+        server.push_line("0.02 E srv load_model: failed to load draft model, 'd.gguf'".into());
+        assert!(reason(&server, Engine::LlamaCpp).contains("Drafting off"));
         server.push_line("2026-12-21 23:27:43.037  ERROR startup failed".into());
         server.push_line("2026-12-21 23:27:43.137  FATAL out of memory".into());
         assert_eq!(

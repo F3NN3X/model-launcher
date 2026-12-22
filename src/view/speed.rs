@@ -36,7 +36,7 @@ impl Launcher {
     }
 
     fn runs_selected(&self, cx: &gpui_kit::App) -> bool {
-        self.server
+        self.shown_server()
             .read(cx)
             .launch()
             .is_some_and(|running| running.same_server(&self.selected_launch()))
@@ -48,7 +48,12 @@ impl Launcher {
             return;
         };
         let name = name.clone();
-        let server = self.server.read(cx);
+        let preset = self.config.presets.iter().find(|p| p.name == name);
+        let Some((preset, server)) = preset.and_then(|p| Some((p, self.server_of(p)?.read(cx))))
+        else {
+            self.test = Test::None;
+            return;
+        };
         match server.status() {
             // Asleep: the first request would also wait for the model.
             Status::Ready => {}
@@ -64,20 +69,24 @@ impl Launcher {
             }
         }
         let launch = server.launch().filter(|launch| launch.preset == name);
-        let preset = self.config.presets.iter().find(|p| p.name == name);
-        let (Some(launch), Some(preset)) = (launch, preset) else {
+        let Some(launch) = launch else {
             self.test = Test::None;
             return;
         };
-        let (url, settings) = (launch.url(), preset.settings_id());
+        // Through the door, which also knows the way to servers elsewhere.
+        let (url, settings) = (launch.public_url(), preset.settings_id());
+        let is_here = launch.remote.is_none();
+        let model = launch.model.id.clone();
         self.test = Test::Running(name.clone());
         cx.spawn_in(window, async move |this, cx| {
-            let found = cx.background_spawn(async move { bench::run(&url) }).await;
+            let found = cx
+                .background_spawn(async move { bench::run(&url, &model) })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.test = Test::None;
                 match found {
                     Ok((read, write)) => {
-                        let vram = this.monitor.read(cx).memory().vram;
+                        let vram = this.monitor.read(cx).memory().vram.filter(|_| is_here);
                         let speed = Speed {
                             read,
                             write,
@@ -101,7 +110,8 @@ impl Launcher {
     pub(super) fn speed_section(&self, cx: &Context<Self>) -> Div {
         let preset = self.config.preset();
         let runs = self.runs_selected(cx);
-        let other_runs = !runs && self.server.read(cx).launch().is_some();
+        let other_runs = !runs && self.shown_server().read(cx).launch().is_some();
+        let is_short = preset.context.0 < bench::CONTEXT;
         let (label, busy) = match &self.test {
             Test::None if other_runs => ("Switch and test", false),
             Test::None if !runs => ("Start and test", false),
@@ -112,13 +122,14 @@ impl Launcher {
         let about: SharedString = match &preset.speed {
             Some(speed) if speed.settings == preset.settings_id() => figures(speed).into(),
             Some(speed) => format!("{}, with other settings", figures(speed)).into(),
+            None if is_short => "The test needs a context of 16,384 tokens or more".into(),
             None => "A long prompt and a long answer, the same for every preset".into(),
         };
         let button = Button::new("test-speed")
             .label(label)
             .outline()
             .small()
-            .disabled(busy)
+            .disabled(busy || is_short)
             .on_click(cx.listener(|this, _, window, cx| this.test_speed(window, cx)));
         let own = ui::row("This preset", Some(about), button);
         let selected = self.config.selected;

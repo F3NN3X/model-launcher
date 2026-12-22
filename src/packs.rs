@@ -100,6 +100,15 @@ const QWEN4_HC8: &str = "Qwen4-35B-A3B-NVFP4-Abliterated-HC8-ninfer-v3.ninfer";
 /// and are not one themselves.
 const TABLE_MARKS: [&str; 2] = ["ngram", "engram"];
 
+/// What the image readers of llama.cpp's models have in theirs.
+const PROJECTOR: &str = "mmproj";
+/// In the name of the first file of a `.gguf` model in several.
+const FIRST: &str = "-00001-of-";
+/// What the small models that guess ahead for another `.gguf` one have in
+/// their names, and how the names of those start that hold its MTP layers.
+const DRAFTS: [&str; 5] = ["dflash2", "dflash", "dspark", "eagle3", "lilicorr"];
+const MTP: &str = "mtp-";
+
 /// The files the user's scripts gave another name: repository, file, name here.
 const RENAMED: &[(&str, &str, &str)] = &[
     (
@@ -136,7 +145,11 @@ fn stem(file: &str) -> &str {
 }
 
 pub fn name(file: &str) -> &str {
-    known(file).map_or_else(|| stem(file), |k| k.name)
+    let own = || match part(file) {
+        Some(_) => &file[..file.rfind(FIRST).unwrap_or(file.len())],
+        None => stem(file),
+    };
+    known(file).map_or_else(own, |k| k.name)
 }
 
 pub fn about(file: &str) -> Option<&'static str> {
@@ -157,6 +170,125 @@ pub fn is_for(engine: Engine, path: &str) -> bool {
     Path::new(path)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case(engine.extension()))
+        && (engine != Engine::LlamaCpp || !is_helper(path))
+}
+
+/// Whether the `.gguf` file only helped to make others, or is a later part of a
+/// model in several files, of which the engine is given the first.
+fn is_helper(path: &str) -> bool {
+    let file = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase();
+    file.starts_with("imatrix") || part(&file).is_some_and(|(n, _)| n > 1)
+}
+
+/// Which part the file is of a model in how many, such as "…-00002-of-00003.gguf".
+fn part(file: &str) -> Option<(u32, u32)> {
+    let (name, extension) = file.rsplit_once('.')?;
+    let (before, count) = name.rsplit_once("-of-")?;
+    let (_, number) = before.rsplit_once('-')?;
+    let is_number = |text: &str| text.len() == 5 && text.bytes().all(|b| b.is_ascii_digit());
+    (extension.eq_ignore_ascii_case("gguf") && is_number(count) && is_number(number))
+        .then(|| Some((number.parse().ok()?, count.parse().ok()?)))?
+}
+
+/// The names of the files that belong to the first one of a model in several.
+/// The engine finds them by these, so they cannot be chosen.
+pub fn later_parts(first: &str) -> Vec<String> {
+    let (Some((1, count)), Some(at)) = (part(first), first.rfind(FIRST)) else {
+        return Vec::new();
+    };
+    let (before, after) = (&first[..at], &first[at + FIRST.len()..]);
+    (2..=count)
+        .map(|n| format!("{before}-{n:05}-of-{after}"))
+        .collect()
+}
+
+/// The model file at `path`, and its later parts if it has any, with whether
+/// each is there.
+fn all_parts(path: &Path) -> impl Iterator<Item = (PathBuf, bool)> {
+    let file = path.file_name().and_then(|file| file.to_str());
+    let later = later_parts(file.unwrap_or_default());
+    std::iter::once(path.to_path_buf())
+        .chain(later.into_iter().map(|part| path.with_file_name(part)))
+        .map(|path| {
+            let is_there = path.is_file();
+            (path, is_there)
+        })
+}
+
+/// The files that make up the model at `path`, of those that are there.
+pub fn files_of(path: &Path) -> Vec<PathBuf> {
+    all_parts(path)
+        .filter_map(|(path, is_there)| is_there.then_some(path))
+        .collect()
+}
+
+/// A file that the model at `path` needs and is not there.
+pub fn missing_part(path: &Path) -> Option<PathBuf> {
+    all_parts(path).find_map(|(path, is_there)| (!is_there).then_some(path))
+}
+
+/// Their size together.
+pub fn size_of(path: &Path) -> u64 {
+    let sizes = files_of(path).into_iter().filter_map(|p| p.metadata().ok());
+    sizes.map(|meta| meta.len()).sum()
+}
+
+/// The image reader of a `.gguf` model.
+pub fn is_projector(file: &str) -> bool {
+    file.to_lowercase().contains(PROJECTOR)
+}
+
+/// Whether it is a small model that guesses ahead for another.
+pub fn is_draft(file: &str) -> bool {
+    let file = file.to_lowercase();
+    file.ends_with(".gguf")
+        && (file.starts_with(MTP) || DRAFTS.iter().any(|mark| file.contains(mark)))
+}
+
+/// Whether it holds the MTP layers of another, which llama.cpp has to be told.
+pub fn is_mtp(file: &str) -> bool {
+    is_draft(file) && file.to_lowercase().starts_with(MTP)
+}
+
+/// The model that an image reader is for, as far as its name says: without
+/// the number format, such as "-F16", and with one kind of dash.
+fn projector_of(file: &str) -> String {
+    let name = plain_name(stem(file));
+    let (before, after) = name.split_once(PROJECTOR).unwrap_or(("", &name));
+    let before = before.trim_matches('-');
+    if !before.is_empty() {
+        return before.into();
+    }
+    without_format(after)
+}
+
+/// The model that a draft model is for, in the same way.
+fn drafted_by(file: &str) -> String {
+    let mut name = plain_name(stem(file));
+    for mark in DRAFTS {
+        name = name.replace(mark, "");
+    }
+    without_format(name.strip_prefix(MTP).unwrap_or(&name))
+}
+
+fn without_format(name: &str) -> String {
+    const FORMATS: [&str; 16] = [
+        "f16", "bf16", "f32", "q8", "q6", "q5", "q4", "int4", "int8", "nvfp4", "0", "1", "k", "m",
+        "s", "xl",
+    ];
+    let mut words: Vec<&str> = name.split('-').filter(|word| !word.is_empty()).collect();
+    while words.last().is_some_and(|word| FORMATS.contains(word)) {
+        words.pop();
+    }
+    words.join("-")
+}
+
+fn plain_name(name: &str) -> String {
+    name.to_lowercase().replace(['_', '.', ' '], "-")
 }
 
 /// Where in the lowercase file name an n-gram table says that it is one.
@@ -164,8 +296,10 @@ fn table_mark(lower: &str) -> Option<usize> {
     TABLE_MARKS.iter().filter_map(|mark| lower.find(mark)).min()
 }
 
+/// Whether it only goes with a model: an n-gram table, an image reader or a
+/// draft model.
 pub fn is_table(file: &str) -> bool {
-    table_mark(&file.to_lowercase()).is_some()
+    table_mark(&file.to_lowercase()).is_some() || is_projector(file) || is_draft(file)
 }
 
 /// Whether NInfer-all refuses the model without an n-gram table in another
@@ -174,9 +308,17 @@ pub fn needs_table(engine: Engine, file: &str) -> bool {
     engine == Engine::NinferAll && file.to_lowercase().starts_with("qwen4")
 }
 
-/// Whether the n-gram table `table` is for the model `file`: what comes before
+/// Whether `table`, which only goes with a model, is for `file`: what comes before
 /// the mark in its name is the start of the model's.
 pub fn table_fits(table: &str, file: &str) -> bool {
+    if is_projector(table) {
+        let of = projector_of(table);
+        return !of.is_empty() && plain_name(file).starts_with(&of);
+    }
+    if is_draft(table) {
+        let of = drafted_by(table);
+        return !of.is_empty() && plain_name(file).starts_with(&of);
+    }
     let table = table.to_lowercase();
     let Some(mark) = table_mark(&table) else {
         return false;
@@ -197,6 +339,13 @@ pub fn local_name(repo: &str, path: &str) -> Option<String> {
     }
     let is_plain = !file.starts_with('.')
         && !file.contains(|c: char| c.is_control() || r#"<>:"\|?*"#.contains(c));
+    // Many are called the same, which does not tell what model they are for.
+    if is_projector(file) && projector_of(file).is_empty() {
+        let model = repo.rsplit('/').next().unwrap_or(repo);
+        let model = model.trim_end_matches("-GGUF").trim_end_matches("-gguf");
+        let rest = file[PROJECTOR.len().min(file.len())..].trim_start_matches(['-', '_', '.']);
+        return is_plain.then(|| format!("{PROJECTOR}-{model}-{rest}"));
+    }
     is_plain.then(|| file.into())
 }
 
@@ -216,6 +365,7 @@ pub struct Pack {
     pub engine: Engine,
     pub dir: PathBuf,
     pub file: String,
+    /// Of all its parts, if it is in several.
     pub bytes: u64,
 }
 
@@ -224,7 +374,7 @@ impl Pack {
         self.dir.join(&self.file)
     }
 
-    /// An n-gram table, which goes with a model and cannot run by itself.
+    /// An n-gram table, image reader or draft model, which cannot run by itself.
     pub fn is_table(&self) -> bool {
         is_table(&self.file)
     }
@@ -247,12 +397,12 @@ pub fn scan(engine: Engine, dir: &Path) -> Vec<Pack> {
             if !is_for(engine, &file) {
                 return None;
             }
-            let meta = fs::metadata(entry.path()).ok()?;
-            meta.is_file().then(|| Pack {
+            let path = entry.path();
+            path.is_file().then(|| Pack {
                 engine,
                 dir: dir.into(),
                 file,
-                bytes: meta.len(),
+                bytes: size_of(&path),
             })
         })
         .collect();
@@ -293,6 +443,62 @@ mod tests {
         assert!(table_fits(other, "DeepSeek-V4.1-Flash-1214-GSQ-RCO.ninfer"));
         assert!(!table_fits("ngram-table.ninfer", hc8));
         assert!(needs_table(Engine::NinferAll, hc8) && !needs_table(Engine::Ninfer, hc8));
+    }
+
+    #[test]
+    fn an_image_reader_goes_with_its_model() {
+        let model = "Qwen3VL-4B-Instruct-Q8_0.gguf";
+        assert!(table_fits("mmproj-Qwen3VL-4B-Instruct-F16.gguf", model));
+        assert!(table_fits("Qwen3VL-4B-Instruct.mmproj-Q8_0.gguf", model));
+        assert!(!table_fits("mmproj-Qwen3VL-8B-Instruct-F16.gguf", model));
+        assert!(!table_fits("mmproj-F16.gguf", model));
+        // Which is why such a one is saved under another name.
+        let name = local_name("unsloth/Qwen3.8-27B-GGUF", "mmproj-BF16.gguf").unwrap();
+        assert_eq!(name, "mmproj-Qwen3.8-27B-BF16.gguf");
+        assert!(table_fits(&name, "Qwen3.8-27B-UD-Q4_K_XL.gguf"));
+    }
+
+    #[test]
+    fn a_draft_model_goes_with_its_model() {
+        let model = "Qwen3.8-27B-UD-Q4_K_XL.gguf";
+        for draft in [
+            "mtp-Qwen3.8-27B-Q4_0.gguf",
+            "dflash-Qwen3.8-27B-Q4_K_M.gguf",
+            "Qwen3.8-27B-DFlash2-BF16.gguf",
+        ] {
+            assert!(is_table(draft) && table_fits(draft, model), "{draft}");
+        }
+        assert!(!table_fits("dflash-Qwen3.8-9B-Q8_0.gguf", model));
+        // It has the layers inside, and is a whole model.
+        assert!(!is_draft("Qwen3.8-27B-MTP-Q4_K_M.gguf") && !is_draft("m-dflash2.basalt"));
+        assert!(is_mtp("mtp-Qwen3.8-27B-Q4_0.gguf") && !is_mtp("dflash-Qwen3.8-27B-Q8_0.gguf"));
+    }
+
+    #[test]
+    fn only_whole_gguf_models_are_listed() {
+        let is = |path| is_for(Engine::LlamaCpp, path);
+        assert!(is("a/M-Q4_K_M.gguf") && is("M-00001-of-00003.gguf") && is("mmproj-F16.gguf"));
+        assert!(!is("M-00002-of-00003.gguf") && !is("imatrix_unsloth.gguf") && !is("M.basalt"));
+        assert_eq!(part("Model-1-of-a-kind.gguf"), None);
+        assert_eq!(part("M-00001-of-00003.basalt"), None);
+    }
+
+    #[test]
+    fn a_model_in_parts_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = "M-Q8-00001-of-00003.gguf";
+        assert_eq!(name(first), "M-Q8");
+        assert_eq!(
+            later_parts(first),
+            ["M-Q8-00002-of-00003.gguf", "M-Q8-00003-of-00003.gguf"]
+        );
+        assert!(later_parts("M-Q8-00002-of-00003.gguf").is_empty());
+        fs::write(dir.path().join(first), "123").unwrap();
+        fs::write(dir.path().join("M-Q8-00002-of-00003.gguf"), "45").unwrap();
+        let found = scan(Engine::LlamaCpp, dir.path());
+        assert_eq!((found.len(), found[0].bytes), (1, 5));
+        let missing = missing_part(&found[0].path()).unwrap();
+        assert!(missing.ends_with("M-Q8-00003-of-00003.gguf"));
     }
 
     #[test]

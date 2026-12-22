@@ -37,7 +37,7 @@ struct Known {
 #[derive(Default)]
 pub(super) struct Engines {
     /// In the order of [`Engine::ALL`].
-    known: [Known; 3],
+    known: [Known; 4],
     asked: Option<Instant>,
     /// What Basalt says about this PC.
     checks: Option<Result<Vec<Check>, SharedString>>,
@@ -113,6 +113,7 @@ impl Launcher {
                 let work = Work::Install {
                     version: release.version,
                     archive: release.archive,
+                    more: release.more,
                 };
                 jobs.start(release.engine, engines::downloads(release.engine), work, cx);
             }
@@ -135,11 +136,13 @@ impl Launcher {
     ) {
         let before = self.config.managed_version(engine).map(str::to_string);
         self.use_version(engine, Some(version.into()), cx);
-        let running = self.server.read(cx).launch().map(|l| l.dir.clone());
+        let running = self.servers.running(cx);
         for old in engines::installed(engine) {
             let keep = old == version
                 || Some(&old) == before.as_ref()
-                || running == Some(engines::dir(engine, &old));
+                || running
+                    .iter()
+                    .any(|(_, launch)| launch.dir == engines::dir(engine, &old));
             if keep {
                 continue;
             }
@@ -180,19 +183,82 @@ impl Launcher {
                     this.check_engines(cx);
                 })),
         );
-        let sections: Vec<_> = Engine::ALL
+        let (here, others): (Vec<_>, Vec<_>) = Engine::ALL
+            .into_iter()
+            .partition(|engine| self.has_engine(*engine));
+        let sections: Vec<_> = here
             .into_iter()
             .map(|engine| self.version_section(engine, cx))
             .collect();
+        let others: Vec<_> = others
+            .into_iter()
+            .map(|engine| self.offer_row(engine, cx))
+            .collect();
+        let offers = (!others.is_empty()).then(|| {
+            ui::section(
+                "More engines",
+                Some("Each runs its own kind of model file"),
+                ui::card(others),
+            )
+        });
+        let folders = self.fold(
+            "own-engines",
+            "Use engines you have unpacked yourself",
+            "",
+            cx,
+            |this, cx| this.own_engines_card(cx),
+        );
         v_flex()
             .gap(px(24.))
             .child(header)
             .children(self.jobs_section(cx))
             .children(sections)
+            .children(offers)
+            .child(self.remote_section(cx))
+            .child(folders)
             .child(ui::note(
                 "The app installs engines from their makers' releases on GitHub, in a folder of its own. An update is used from the next start, and the version before is kept.",
             ))
             .into_any_element()
+    }
+
+    /// An engine that is not here, in one line.
+    fn offer_row(&self, engine: Engine, cx: &Context<Self>) -> AnyElement {
+        let about = match engine {
+            Engine::Basalt => "The fastest on RTX 50 cards. For .basalt models",
+            Engine::Ninfer => "For Qwen3.8 and Qwen3.6 as .ninfer models",
+            Engine::NinferAll => "A fork of ninfer that also runs Qwen4 and DeepSeek",
+            Engine::LlamaCpp => "Runs on any card, or without one. For .gguf models",
+            Engine::Other => "",
+        };
+        let latest = &self.engines.known[engine as usize].latest;
+        let (about, button) = match latest {
+            None => (about.to_string(), None),
+            Some(Err(why)) => (why.to_string(), None),
+            Some(Ok(release)) => {
+                let size =
+                    release.archive.bytes + release.more.as_ref().map_or(0, |more| more.bytes);
+                let about = format!("{about} · {}", gib(size));
+                (about, Some(self.install_button(engine, release, cx)))
+            }
+        };
+        ui::row(engine.name(), Some(about.into()), h_flex().children(button))
+    }
+
+    fn install_button(&self, engine: Engine, release: &Release, cx: &Context<Self>) -> Button {
+        let version = &release.version;
+        let label = match self.config.managed_version(engine) {
+            Some(_) => format!("Update to {version}"),
+            None => "Install".into(),
+        };
+        let release = release.clone();
+        Button::new(("install", engine as usize))
+            .label(label)
+            .accessibility_label(format!("Install {} {version}", engine.name()))
+            .small()
+            .primary()
+            .disabled(self.jobs.read(cx).installs(engine))
+            .on_click(cx.listener(move |this, _, _, cx| this.install(release.clone(), cx)))
     }
 
     fn version_section(&self, engine: Engine, cx: &Context<Self>) -> Div {
@@ -219,7 +285,7 @@ impl Launcher {
             ),
             None => (
                 "Not installed".into(),
-                "Let the app install it, or set your own copy's folder in Settings".to_string(),
+                "Let the app install it, or set your own copy's folder below".to_string(),
             ),
         };
         let others = engines::installed(engine)
@@ -260,25 +326,12 @@ impl Launcher {
         let version = &release.version;
         let current = self.config.managed_version(engine);
         let is_installed = engines::installed(engine).contains(version);
-        let busy = self.jobs.read(cx).installs(engine);
-        let install = (current != Some(version.as_str()) && !is_installed).then(|| {
-            let label = match current {
-                Some(_) => format!("Update to {version}"),
-                None => "Install".into(),
-            };
-            let release = release.clone();
-            Button::new(("install", engine as usize))
-                .label(label)
-                .accessibility_label(format!("Install {} {version}", engine.name()))
-                .small()
-                .primary()
-                .disabled(busy)
-                .on_click(cx.listener(move |this, _, _, cx| this.install(release.clone(), cx)))
-        });
+        let install = (current != Some(version.as_str()) && !is_installed)
+            .then(|| self.install_button(engine, release, cx));
         let about = format!(
             "Released {} · {} to download",
             release.date,
-            gib(release.archive.bytes)
+            gib(release.archive.bytes + release.more.as_ref().map_or(0, |more| more.bytes))
         );
         let notes = release.notes.clone();
         ui::row(

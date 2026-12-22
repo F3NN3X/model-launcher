@@ -8,13 +8,10 @@ use gpui_kit::{
 };
 
 use super::{Launcher, Page};
-use crate::{launch::Launch, preset::Choice as _, server::Status, ui};
+use crate::{engine::Engine, launch::Launch, preset::Choice as _, server::Status, ui};
 
 impl Launcher {
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let server = self.server.read(cx);
-        let status = server.status().clone();
-        let running = server.launch().cloned();
         let rows: Vec<_> = self
             .config
             .presets
@@ -22,13 +19,18 @@ impl Launcher {
             .enumerate()
             .map(|(ix, preset)| {
                 let selected = self.page == Page::Preset && self.config.selected == ix;
-                let live = running.as_ref().is_some_and(|running| {
+                let server = self.server_of(preset).map(|server| server.read(cx));
+                let running = server.and_then(|server| server.launch());
+                let live = running.is_some_and(|running| {
                     running.preset == preset.name
                         && running.same_server(&Launch::new(&self.config, preset))
                 });
+                let status = server.map_or(Status::Stopped, |server| server.status().clone());
                 let lost = !preset.model.is_empty() && !self.has_model(preset);
                 let detail = if lost {
                     "Model is missing".into()
+                } else if preset.engine == Engine::Other {
+                    preset.place()
                 } else {
                     format!(
                         "{} · {}",
@@ -124,24 +126,6 @@ impl Launcher {
                     }))
                     .child(
                         ui::nav_row(
-                            "nav-log",
-                            IconName::SquareTerminal,
-                            "Server log",
-                            self.page == Page::Log,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.show(Page::Log, cx))),
-                    )
-                    .child(
-                        ui::nav_row(
-                            "nav-usage",
-                            IconName::ChartPie,
-                            "Usage",
-                            self.page == Page::Usage,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.show(Page::Usage, cx))),
-                    )
-                    .child(
-                        ui::nav_row(
                             "nav-models",
                             IconName::Folder,
                             "Models",
@@ -167,6 +151,15 @@ impl Launcher {
                     .child(
                         ui::nav_row("nav-apps", IconName::Globe, "Apps", self.page == Page::Apps)
                             .on_click(cx.listener(|this, _, _, cx| this.show(Page::Apps, cx))),
+                    )
+                    .child(
+                        ui::nav_row(
+                            "nav-activity",
+                            IconName::ChartPie,
+                            "Activity",
+                            matches!(self.page, Page::Log | Page::Usage),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.show(Page::Usage, cx))),
                     )
                     .child(
                         ui::nav_row(

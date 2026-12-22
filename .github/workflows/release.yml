@@ -7,9 +7,13 @@ on:
 
 permissions:
   contents: write
+  # SignPath looks up what a run has built.
+  actions: read
 
 env:
   RUSTC_WRAPPER: ""
+  # Signing is left out until the repository has these; see the README.
+  SIGNPATH_ORGANIZATION: ${{ vars.SIGNPATH_ORGANIZATION }}
 
 jobs:
   release:
@@ -33,6 +37,28 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      - name: Hand in the app for signing
+        if: env.SIGNPATH_ORGANIZATION != ''
+        id: app
+        uses: actions/upload-artifact@v7
+        with:
+          name: app
+          path: target/release/model-launcher.exe
+
+      - name: Sign the app
+        if: env.SIGNPATH_ORGANIZATION != ''
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_TOKEN }}
+          organization-id: ${{ env.SIGNPATH_ORGANIZATION }}
+          project-slug: model-launcher
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.app.outputs.artifact-id }}
+          # Someone has to approve it first.
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: target/release
+
       - name: Make the installer
         shell: pwsh
         run: |
@@ -40,6 +66,36 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup --yes --no-progress --version 6.7.1 }
           & $iscc "/DVersion=$env:VERSION" installer\setup.iss
           if ($LASTEXITCODE) { throw "ISCC ended with $LASTEXITCODE" }
+
+      - name: Hand in the installer for signing
+        if: env.SIGNPATH_ORGANIZATION != ''
+        id: installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: target/installer/*.exe
+
+      - name: Sign the installer
+        if: env.SIGNPATH_ORGANIZATION != ''
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_TOKEN }}
+          organization-id: ${{ env.SIGNPATH_ORGANIZATION }}
+          project-slug: model-launcher
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.installer.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: target/installer
+
+      - name: Check the signatures
+        if: env.SIGNPATH_ORGANIZATION != ''
+        shell: pwsh
+        run: |
+          foreach ($file in "target\release\model-launcher.exe", "target\installer\model-launcher-$env:VERSION-setup.exe") {
+            $status = (Get-AuthenticodeSignature $file).Status
+            if ($status -ne "Valid") { throw "The signature of $file is $status" }
+          }
 
       - name: Publish
         shell: pwsh
@@ -50,3 +106,12 @@ jobs:
             --title "Model Launcher $env:VERSION" `
             "target\installer\model-launcher-$env:VERSION-setup.exe"
           if ($LASTEXITCODE) { throw "gh ended with $LASTEXITCODE" }
+
+      - name: Make the winget manifests
+        shell: pwsh
+        run: installer\winget.ps1 -Version $env:VERSION -Installer "target\installer\model-launcher-$env:VERSION-setup.exe"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winget
+          path: target/winget

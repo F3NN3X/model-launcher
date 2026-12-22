@@ -115,21 +115,19 @@ impl Launcher {
     fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::Open => bring_back(window),
-            Action::Start if self.server.read(cx).launch().is_none() => {
+            Action::Start if !self.servers.any_runs(cx) => {
                 self.start(window, cx);
             }
             Action::Start => {}
-            Action::Stop => self.stop_by_hand(cx),
+            Action::Stop => self.stop_all_by_hand(cx),
             Action::Run(ix) => {
                 self.select(ix, window, cx);
-                let running = self.server.read(cx).launch();
+                let running = self.shown_server().read(cx).launch();
                 if running.is_none_or(|running| !running.same_server(&self.selected_launch())) {
                     self.start(window, cx);
                 }
             }
-            Action::Quit => self
-                .server
-                .update(cx, |server, cx| server.stop_and_quit(cx)),
+            Action::Quit => self.quit(cx),
         }
     }
 
@@ -137,7 +135,7 @@ impl Launcher {
     /// Always false with a tray icon: the window is hidden, not closed.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !tray::is_installed(cx) {
-            return may_quit(&self.server, window, cx);
+            return self.may_quit(window, cx);
         }
         show_window(window, SW_HIDE);
         if !self.config.knows_tray {
@@ -163,19 +161,27 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let status = server.read(cx).status().clone();
-        if status != self.seen_status {
+        self.quit_if_done(cx);
+        let id = server.entity_id();
+        if self.servers.seen.get(&id).unwrap_or(&Status::Stopped) != &status {
             // The window shows it by itself.
             if let Status::Failed(why) = &status
                 && !window.is_window_active()
             {
                 notify("server", "The server is not running", why.clone(), cx);
             }
-            self.seen_status = status;
+            if status == Status::Stopped {
+                self.on_demand.memory_freed();
+            }
+            self.servers.seen.insert(id, status.clone());
             self.update_tray(cx);
             self.sync_on_demand(cx);
             self.sync_sharing(cx);
             self.usage.save();
-            if *self.server.read(cx).status() == Status::Ready {
+            if self.page == Page::Apps {
+                self.check_apps(cx);
+            }
+            if status == Status::Ready {
                 self.end_guide(cx);
             }
             self.go_on_with_test(window, cx);
@@ -205,7 +211,7 @@ impl Launcher {
             self.prepare_guide(cx);
         }
         let memory = monitor.read(cx).memory();
-        if *self.server.read(cx).status() == Status::Ready && self.low_ram.check(memory) {
+        if self.servers.any_runs(cx) && self.low_ram.check(memory) {
             let free = memory.free_ram.unwrap_or_default();
             let what = format!("Only {free:.1} GiB of RAM is free");
             let advice = "Close some apps, or requests to the model may be ended.";
@@ -220,49 +226,54 @@ impl Launcher {
     }
 
     pub(super) fn update_tray(&self, cx: &mut Context<Self>) {
-        let server = self.server.read(cx);
-        let running = server.launch();
+        let running = self.servers.running(cx);
+        let is_stopping =
+            |(server, _): &(Entity<Server>, _)| *server.read(cx).status() == Status::Stopping;
         let shown = Shown {
-            status: server.headline(),
-            running: running.is_some(),
-            stopping: *server.status() == Status::Stopping,
+            status: self.headline(cx),
+            running: !running.is_empty(),
+            stopping: running.iter().any(is_stopping),
             presets: self
                 .config
                 .presets
                 .iter()
-                .map(|p| (p.name.clone(), running.is_some_and(|r| r.preset == p.name)))
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        running.iter().any(|(_, r)| r.preset == p.name),
+                    )
+                })
                 .collect(),
         };
         tray::show(shown, cx);
     }
-}
 
-/// Without a tray icon, closing ends the server, so ask first. While it is
-/// already stopping, a second close does not wait for it.
-fn may_quit(server: &Entity<Server>, window: &mut Window, cx: &mut App) -> bool {
-    let state = server.read(cx);
-    if state.launch().is_none() || *state.status() == Status::Stopping {
-        cx.quit();
-        return true;
+    /// Without a tray icon, closing ends the servers, so ask first. While they are
+    /// already stopping, a second close does not wait for them.
+    fn may_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.servers.any_runs(cx) || self.servers.quitting {
+            cx.quit();
+            return true;
+        }
+        if window.has_active_dialog(cx) {
+            return false;
+        }
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .title("Stop the server and quit?")
+                .description("Apps using the model lose their connection.")
+                .show_cancel(true)
+                .ok_text("Stop and quit")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    view.update(cx, |view, cx| view.quit(cx));
+                    true
+                })
+        });
+        false
     }
-    if window.has_active_dialog(cx) {
-        return false;
-    }
-    let server = server.clone();
-    window.open_alert_dialog(cx, move |alert, _, _| {
-        let server = server.clone();
-        alert
-            .title("Stop the server and quit?")
-            .description("Apps using the model lose their connection.")
-            .show_cancel(true)
-            .ok_text("Stop and quit")
-            .ok_variant(ButtonVariant::Danger)
-            .on_ok(move |_, _, cx| {
-                server.update(cx, |server, cx| server.stop_and_quit(cx));
-                true
-            })
-    });
-    false
 }
 
 /// A Windows notification; a click on it opens the window.

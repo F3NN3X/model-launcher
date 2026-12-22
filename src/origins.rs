@@ -46,7 +46,7 @@ impl Origins {
     pub fn of(&self, pack: &Pack) -> Option<&Origin> {
         self.0.iter().find(|o| {
             o.engine == pack.engine
-                && o.wanted.bytes == pack.bytes
+                && o.wanted.size() == pack.bytes
                 && o.wanted.file.eq_ignore_ascii_case(&pack.file)
         })
     }
@@ -62,7 +62,7 @@ impl Origins {
             let same = listed
                 .iter()
                 .flat_map(|wanted| [wanted.clone(), wanted.with_owner()])
-                .find(|w| w.bytes == pack.bytes && w.file.eq_ignore_ascii_case(&pack.file));
+                .find(|w| w.size() == pack.bytes && w.file.eq_ignore_ascii_case(&pack.file));
             if let Some(wanted) = same {
                 self.insert(engine, wanted);
                 learned = true;
@@ -77,7 +77,7 @@ impl Origin {
     pub fn newer<'a>(&self, listed: &'a [Wanted]) -> Option<&'a Wanted> {
         listed
             .iter()
-            .find(|w| w.path == self.wanted.path && w.sha256 != self.wanted.sha256)
+            .find(|w| w.path == self.wanted.path && !w.is_same_version(&self.wanted))
     }
 }
 
@@ -93,6 +93,7 @@ mod tests {
             bytes,
             sha256: sha256.into(),
             replaces: false,
+            later: Vec::new(),
         }
     }
 

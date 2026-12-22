@@ -62,7 +62,7 @@ pub fn download(installer: &Wanted) -> Result<PathBuf> {
     let file = dir.join(&installer.file);
     // One from before is not trusted to be whole.
     transfer::remove(&file)?;
-    let open = |from| hub::open_url(&installer.path, from);
+    let open = |file: &Wanted, from| hub::open_url(&file.path, from);
     let end = transfer::download(installer, &dir, &Control::default(), open, PAUSE)?;
     anyhow::ensure!(end == End::Finished, "The download was stopped");
     Ok(file)

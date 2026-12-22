@@ -17,11 +17,13 @@ use windows_sys::Win32::{
 
 use crate::files;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Secret {
     HuggingFace,
     /// What other devices have to give to use the model.
     Sharing,
+    /// What the server at this address asks for.
+    Server(String),
 }
 
 fn target(secret: Secret) -> Vec<u16> {
@@ -31,8 +33,9 @@ fn target(secret: Secret) -> Vec<u16> {
         "ModelLauncher"
     };
     let name = match secret {
-        Secret::HuggingFace => "huggingface",
-        Secret::Sharing => "sharing",
+        Secret::HuggingFace => "huggingface".to_string(),
+        Secret::Sharing => "sharing".to_string(),
+        Secret::Server(address) => format!("server/{address}"),
     };
     format!("{app}/{name}").encode_utf16().chain([0]).collect()
 }

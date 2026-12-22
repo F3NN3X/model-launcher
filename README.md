@@ -3,9 +3,10 @@
 A small Windows app that runs local language models and keeps your coding tools
 pointed at them. Pick a preset, press *Start server*, and any app that speaks
 the OpenAI or Anthropic API can use the model at `http://127.0.0.1:8081/v1`,
-always under the name `qwen-local`.
+always under one name that you choose. Several models can run side by side, each
+under a name of its own.
 
-![A preset with its settings, and the server running](docs/preset.png)
+![A preset with its settings, and two models running](docs/preset.png)
 
 | Get models | Light look |
 | --- | --- |
@@ -18,6 +19,11 @@ It installs and updates the servers for you, or uses copies you have:
   models
 - [NInfer-all](https://github.com/iamwavecut/ninfer-all), a fork that also runs
   Qwen4
+- [llama.cpp](https://github.com/ggml-org/llama.cpp), for `.gguf` models, on any
+  card or without one
+
+A model on a server you already have, such as [Ollama](https://ollama.com),
+[LM Studio](https://lmstudio.ai) or one on another computer, can be a preset too.
 
 The defaults were measured on an RTX 5090 with 64 GB of RAM. The UI is
 [gpui](https://github.com/zed-industries/zed) with
@@ -38,19 +44,21 @@ install it, which stops a running server first.
 The first start opens *Get started*, which suggests an engine and a few models that
 fit your card, and starts the first one. *Settings* opens it again. You can also do
 it by hand: install an engine on the *Engines* page or set the folder of your own
-copy in *Settings*, get a model on the *Models* page and choose it in a preset.
+copy there, get a model on the *Models* page and choose it in a preset.
 
 - **Presets** hold a model and its settings, such as context, KV cache, drafting
-  and vision. The settings shown depend on the model's engine. Changes are saved
-  as you make them and used at the next start.
-- **The mark** beside a preset tells its engine: Basalt, ninfer or NInfer-all.
+  and vision. The settings shown depend on the model's engine, and those that few
+  need are under *More settings*. Changes are saved as you make them and used at
+  the next start.
+- **The mark** beside a preset tells its engine: Basalt, ninfer,
+  NInfer-all, llama.cpp or another server.
 - **Models** are the files directly in each engine's models folder, and in the
   folders you moved some to. A new file shows up when you return to the window.
 - **Start server** checks the engine, the model and the port first. With a server
   running, selecting another preset turns the button into *Switch to …*, and
   changing the running one offers *Restart to apply*.
-- **Settings follow the model.** Basalt's models each take other settings, which the
-  app reads from the model file. It lists only what the model accepts, and a new
+- **Settings follow the model.** Basalt's and llama.cpp's models each take other
+  settings, which the app reads from the model file. It lists only what the model accepts, and a new
   preset starts with what suits the model and your PC. *Recommended settings* goes
   back to that.
 - **Will probably not fit** shows on a preset that needs more video memory than the
@@ -62,14 +70,15 @@ copy in *Settings*, get a model on the *Models* page and choose it in a preset.
   ends again within ten minutes, it stays off and the bar says why.
 - **Test speed** on a preset has the model read a long prompt and write a long
   answer. The result is kept with the preset, and shown beside those of the
-  others. The test is the same for all, so the numbers can be compared.
+  others. The test is the same for all, so the numbers can be compared. It needs a
+  context of 16,384 tokens or more.
 - **Unload when idle** (Basalt) frees the video memory after a while without
   requests. The next request waits while the model loads again.
 - **The bar below** shows the speed while a model answers, the video memory of
   the first NVIDIA card and the free RAM. You get a warning when less than 3 GiB
   of RAM is free.
 
-- **Usage** adds up requests, tokens and speed per day and preset. Only numbers are
+- **Activity** has the server's log, and adds up requests, tokens and speed per day and preset. Only numbers are
   kept, on this computer, not what was asked or answered.
 
 Closing the window leaves the app and its server running in the tray. Its menu
@@ -83,20 +92,49 @@ Only one copy runs at a time; starting it again shows the first one's window.
 | `--start` | Starts the preset selected last, also in a copy that already runs |
 | `--hidden` | Opens in the tray, as *Start with Windows* does |
 
+## Several models at once
+
+Presets share one name, the *Model id* on the *Apps* page, so starting one takes the
+place of the other. A preset with a *Model id* of its own, under *More settings*, runs
+beside them instead.
+
+- All are at the same address. The `model` in a request picks one, and a name that
+  nobody has gets the model with the shared name.
+- The list of models at `/v1/models` has those that run, or all of them when they
+  start on request. The apps below get an entry for each.
+- The bar below shows the preset you look at, and the others under *Also running*,
+  each with a button to stop it.
+- They share the memory of the card. *Start server* asks first when the others leave
+  too little.
+
+## Servers you already have
+
+The *Engines* page finds Ollama and LM Studio while they run on this computer. For
+others, enter the address and *Connect*, with a key if they ask for one. *Models*
+then makes a preset of one of theirs, which your apps use like any other.
+
+- *Start server* only connects to it, and *Stop* leaves it running. Its model is
+  loaded and kept as that server does.
+- *Context* and *Vision* only say what your apps are told.
+- Only `http` addresses work, so the way to another computer is not encrypted. The
+  key is kept in Windows' Credential Manager.
+
 ## Starting on request
 
 With *Start the server when an app asks* in *Settings*, the server need not run all
-the time. The app listens at the server's address, and a request starts the preset
-that ran last. *Stop it when nobody asks* ends it again and frees the memory.
+the time. A request starts the preset with the name it asks for; of those that share
+one, the preset that ran last. *Stop it when nobody asks* ends it again and frees
+the memory.
 
 - The first request waits while the model loads. That can take a minute or more for
   a large model, and an app with a short time limit may give up; the next request
   then finds it running.
 - Only requests that need the model start it. The list of models is answered
   without, and web pages cannot start it.
+- When the card has no room for another model, the one not used for longest is
+  stopped. One that is answering is waited for.
 - After *Stop* by hand it stays off until you start it.
-- Model Launcher has to run, which it also does in the tray. The engine then listens
-  two ports above the server's.
+- Model Launcher has to run, which it also does in the tray.
 
 ## Engines
 
@@ -111,8 +149,13 @@ the one before is kept to go back to.
 - Basalt needs cuBLAS from NVIDIA's CUDA 13 toolkit, which is not installed for
   you. *Check this PC* says if it, or anything else, is missing.
 - NInfer-all has several builds; the one for your card is picked.
+- llama.cpp comes with NVIDIA's CUDA files. Without an NVIDIA card the app installs its
+  Vulkan build, which runs on cards from AMD and Intel. How much of a model goes on
+  the card is left to llama.cpp; the rest runs from RAM, which is slower.
 - *Extra options* in a preset are added to the engine's command, for anything the
   app has no setting for.
+- The app itself listens at the server's address and passes requests on. The engines
+  have ports of their own, from two above it.
 
 ## Models
 
@@ -120,7 +163,7 @@ The *Models* page lists the model files with their size and presets. *New preset
 makes one with the defaults of the model's engine.
 
 - **One folder for all models** can take the place of the engines' own. It has the
-  subfolders `basalt`, `ninfer` and `ninfer-all`. *Move them here* then moves the
+  subfolders `basalt`, `ninfer`, `ninfer-all` and `llama.cpp`. *Move them here* then moves the
   models there are; until then they are used from where they were.
 - **Get models** lists the models on [Hugging Face](https://huggingface.co) made for
   an engine. Order them by likes, downloads or date, and show only abliterated
@@ -139,6 +182,20 @@ makes one with the defaults of the model's engine.
 - ninfer files come in several formats, which only their first bytes tell. The app
   reads those of the models in view, and marks a file that the engine does not
   load in red.
+- There are far too many `.gguf` models to list, so *Get models* shows the first 1,000
+  chat models in the chosen order, and the search asks Hugging Face. A model in several
+  files is shown, loaded, moved and deleted as one.
+- To read images, a `.gguf` model needs a second file with `mmproj` in its name. It is
+  downloaded with the model if the repository has one, and used by the models whose
+  names start alike.
+- A **draft model** makes a `.gguf` model write faster by guessing ahead. It is a small
+  file with `dflash`, `dspark` or `eagle3` in its name, or `mtp-` before it. Put it
+  beside the model it was made for, with the same name otherwise, and choose
+  *Drafting* under *More settings*. An MTP file took Qwen3.5 4B from 270 to 415
+  tokens/s here. Some are made for one version of llama.cpp only.
+- *Sampling* and *Chat template* under *More settings* take what the makers advise from
+  the model's page, or the page of the model it was made from. Sampling is used where
+  an app does not say.
 - *Newer version* appears on a model when its maker has replaced the file on
   Hugging Face. *Update* loads it in place of the old one, and the presets stay as
   they are. The app knows where it downloaded a model from, and recognises
@@ -175,7 +232,7 @@ extra options of presets from someone else, as they go into the engine's command
 
 *Look* is dark, light or the one Windows uses.
 
-*Copy report* on the log page and in *Settings* copies what helps with a problem:
+*Copy report* beside the log and in *Settings* copies what helps with a problem:
 versions, the card, the preset and the end of the log. Keys, tokens and your user
 name are taken out, but look it over before you post it.
 
@@ -184,7 +241,10 @@ be read is never written over; the window says what is wrong with it.
 
 ## Apps
 
-Other apps need one entry whatever model runs. The *Apps* page keeps that entry
+Other apps need one entry whatever model runs, as presets are served under the same
+*Model id* unless they have their own. Choose your own on the *Apps* page. A running server is started again
+for it, and the apps below follow, also where OpenCode or Zed has the model picked.
+Scripts of your own that name the model have to be changed by hand. The *Apps* page keeps that entry
 up to date in the apps switched on there, at every start or with *Update now*:
 
 | App | File | Entry |
@@ -193,18 +253,22 @@ up to date in the apps switched on there, at every start or with *Update now*:
 | pi | `~/.pi/agent/models.json` | `providers.local` |
 | Zed | `%APPDATA%\Zed\settings.json` | `language_models.openai_compatible.local` |
 | VS Code | `%APPDATA%\Code\User\chatLanguageModels.json` | the provider named `local` |
+| Continue | `~/.continue/models/model-launcher*.yaml` | a file for each model |
+| Cline | `~/.cline/data/settings/models.json` | `providers.local` |
 
-All four are switched on at first, so **the first start edits the files of those
-you have**. The entry carries the port, the context and whether images work. It
+All are switched on at first, so **the first start edits the files of those
+you have**. The entry carries the model id, the port, the context and whether images work. It
 belongs to this app, so changes made to it by hand are replaced; nothing else in
 the file is touched. The first change leaves a copy beside it, ending in
 `.before-model-launcher`. An app without its file is left alone.
 
 - Zed asks for a key for the address once. Any text works.
 - OpenCode reads its settings when it starts, so restart it after a change.
+- In Cline, pick *Local server* as the provider once.
 
-**Claude Code** opens on the model from the *Apps* page, in a folder you choose.
-Only that window uses it; your own login and settings stay as they are.
+**Claude Code** and **[Aider](https://aider.chat)** open on the model from the *Apps*
+page, in a folder you choose. Only that window uses it; your own login and settings
+stay as they are.
 
 ## Other devices
 
@@ -232,10 +296,20 @@ cargo build --release     # target\release\model-launcher.exe
 cargo test
 ```
 
-A tag such as `v0.3.1`, with the same version in `Cargo.toml`, has GitHub test,
+A tag such as `v0.4.0`, with the same version in `Cargo.toml`, has GitHub test,
 build and publish the installer. To build that yourself, use
 [Inno Setup](https://jrsoftware.org/isinfo.php):
-`iscc /DVersion=0.3.1 installer\setup.iss`.
+`iscc /DVersion=0.4.0 installer\setup.iss`.
+
+GitHub also signs the app and its installer once
+[SignPath](https://signpath.org), which is free for open source, has accepted the
+project. It needs the variable `SIGNPATH_ORGANIZATION` and the secret `SIGNPATH_TOKEN` in
+the repository, and at SignPath a project `model-launcher` with the policy
+`release-signing` and the artifact configurations `app` and `installer`. Without the
+variable those steps are left out.
+
+Each release run also makes the manifests for winget, as the artifact `winget`. To
+hand them in, unpack it and run `wingetcreate submit <folder>`.
 
 To click through and screenshot a debug build from a script, use the kit's
 driver, which reads one command per line:
@@ -254,12 +328,14 @@ runs beside a normal copy.
 | File | What it does |
 | --- | --- |
 | `src/engine.rs` | The engines |
-| `src/family.rs` | What each kind of Basalt model accepts and runs best with |
+| `src/family.rs` | What each kind of model accepts and runs best with |
+| `src/gguf.rs` | Reads what a `.gguf` model says about itself |
 | `src/preset.rs` | A preset and the choices for each setting, with their texts |
 | `src/engines.rs` | Installs and updates engines |
 | `src/packs.rs` | Finds models; names and abilities of the known ones |
 | `src/hub.rs` | Searches Hugging Face and reads files from it |
-| `src/secrets.rs` | The Hugging Face token and the key for other devices |
+| `src/advice.rs` | Sampling and chat template from a model's page |
+| `src/secrets.rs` | The Hugging Face token and the keys |
 | `src/origins.rs` | Where models came from, to find newer versions |
 | `src/fit.rs` | Whether a model runs on this PC |
 | `src/transfer.rs`, `src/jobs.rs` | Downloads and moves, and the list of them |
@@ -268,11 +344,13 @@ runs beside a normal copy.
 | `src/server.rs` | The server's status, speed, log and lifecycle |
 | `src/bench.rs` | The speed test |
 | `src/gate.rs` | Lets other devices in, with the key |
-| `src/door.rs` | Starts the server when an app asks |
+| `src/door.rs` | Stands at the server's address: picks the model, starts it on request |
+| `src/request.rs` | Reads and changes the model in a request |
+| `src/remote.rs` | Servers that this app does not run |
 | `src/relay.rs` | Passes requests on, for both of these |
 | `src/usage.rs` | Counts requests and tokens per day and preset |
 | `src/report.rs` | Takes private things out of a report |
-| `src/claude.rs` | Opens Claude Code on the model |
+| `src/claude.rs`, `src/aider.rs` | Open Claude Code and Aider on the model |
 | `src/preset_file.rs` | Presets in a file of their own |
 | `src/updates.rs`, `installer/` | Newer versions of the app, and its installer |
 | `src/apps.rs` | The `local` entry in other apps' settings |

@@ -1,6 +1,9 @@
 //! Finding models on Hugging Face and downloading them.
 
-use std::{path::PathBuf, time::SystemTime};
+use std::{
+    path::PathBuf,
+    time::{Duration, SystemTime},
+};
 
 use gpui_kit::component::{
     Disableable as _, IndexPath, Selectable as _, Sizable as _,
@@ -29,6 +32,8 @@ use crate::{
     ui,
 };
 
+/// How long to wait for more letters before asking Hugging Face.
+const TYPING: Duration = Duration::from_millis(400);
 /// Rows shown at first, and added by "Show more".
 const ROWS: usize = 50;
 
@@ -51,7 +56,7 @@ pub(super) struct Hub {
     hardware_field: Entity<Options>,
     pub sizes: Sizes,
     /// What the results are for, to not ask the same again.
-    asked: Option<(Engine, Sort)>,
+    asked: Option<(Engine, Sort, String)>,
     pub repos: Answer<Vec<Repo>>,
     /// How many of them to show.
     pub rows: usize,
@@ -70,6 +75,7 @@ impl Hub {
                 cx.subscribe(&text, |this: &mut Launcher, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         this.hub.rows = ROWS;
+                        this.search_hub(cx);
                         this.read_sizes(cx);
                         cx.notify();
                     }
@@ -180,7 +186,12 @@ impl Launcher {
     /// Ask for what the page is set to, unless its results are here already.
     pub(super) fn search_hub(&mut self, cx: &mut Context<Self>) {
         let (engine, sort) = (self.hub.engine, self.hub.sort);
-        let asked = Some((engine, sort));
+        // The others are all here, and the page looks through them itself.
+        let text = match engine {
+            Engine::LlamaCpp => self.hub.text.read(cx).value().trim().to_string(),
+            _ => String::new(),
+        };
+        let asked = Some((engine, sort, text.clone()));
         if self.hub.asked == asked && !matches!(self.hub.repos, Answer::Failed(_)) {
             return;
         }
@@ -189,8 +200,12 @@ impl Launcher {
         self.hub.open = None;
         self.hub.rows = ROWS;
         self.hub.search = Some(cx.spawn(async move |this, cx| {
+            if !text.is_empty() {
+                // More letters may follow, which drop this.
+                cx.background_executor().timer(TYPING).await;
+            }
             let found = cx
-                .background_spawn(async move { hub::list(engine, sort) })
+                .background_spawn(async move { hub::list(engine, sort, &text) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.hub.repos = answer(found);
@@ -249,7 +264,37 @@ impl Launcher {
             .filter(|pack| wanted.replaces && pack.engine == engine)
             .find(|pack| pack.file == wanted.file);
         let dir = old.map_or_else(|| self.config.models_dir(engine), |pack| pack.dir.clone());
-        self.download_into(engine, dir, wanted, cx);
+        let reader = self.image_reader_for(&wanted);
+        self.download_into(engine, dir.clone(), wanted, cx);
+        if let Some(reader) = reader {
+            self.download_into(engine, dir, reader, cx);
+        }
+    }
+
+    /// The file that lets llama.cpp's model `wanted` read images, if its
+    /// repository has one and there is none here.
+    fn image_reader_for(&self, wanted: &Wanted) -> Option<Wanted> {
+        let is_model = self.hub.engine == Engine::LlamaCpp && !packs::is_table(&wanted.file);
+        let has_one = self.tables.iter().any(|t| {
+            t.engine == Engine::LlamaCpp
+                && packs::is_projector(&t.file)
+                && packs::table_fits(&t.file, &wanted.file)
+        });
+        if !is_model || has_one {
+            return None;
+        }
+        let files = self.hub.sizes.of_repo(Engine::LlamaCpp, &wanted.repo)?;
+        let readers = files
+            .iter()
+            .filter(|file| packs::is_projector(&file.file))
+            .filter(|file| packs::table_fits(&file.file, &wanted.file));
+        // The usual format, which every card reads, if there are several.
+        readers
+            .max_by_key(|file| {
+                let name = file.file.to_lowercase();
+                name.contains("f16") && !name.contains("bf16")
+            })
+            .cloned()
     }
 
     pub(super) fn download_into(
@@ -297,6 +342,12 @@ impl Launcher {
                 .w(px(width))
                 .child(Select::new(state).accessibility_label(label))
         };
+        // Never hidden while they hide something.
+        let is_filtered = Filter {
+            hardware: Filter::default().hardware,
+            ..self.hub.filter
+        } != Filter::default();
+        let has_more = is_filtered || self.open_parts.contains("filters");
         let bar = v_flex()
             .gap(px(8.))
             .child(
@@ -316,9 +367,21 @@ impl Launcher {
                     .gap(px(8.))
                     .child(field(&self.hub.sort_field, "Order", 215.))
                     .child(field(&self.hub.hardware_field, "Hardware", 180.))
-                    .child(field(&self.hub.kind_field, "Kind", 145.))
-                    .child(field(&self.hub.ability_field, "Ability", 160.))
-                    .child(field(&self.hub.added_field, "Added", 150.)),
+                    .when(has_more, |el| {
+                        el.child(field(&self.hub.kind_field, "Kind", 145.))
+                            .child(field(&self.hub.ability_field, "Ability", 160.))
+                            .child(field(&self.hub.added_field, "Added", 150.))
+                    })
+                    .children((!is_filtered).then(|| {
+                        Button::new("more-filters")
+                            .label(if has_more {
+                                "Fewer filters"
+                            } else {
+                                "More filters"
+                            })
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_part("filters", cx)))
+                    })),
             );
         let results = match &self.hub.repos {
             Answer::Waiting => ui::note("Asking Hugging Face…").into_any_element(),
@@ -555,7 +618,7 @@ impl Launcher {
         let with_owner = file.with_owner();
         let installed = [file, &with_owner].iter().any(|f| {
             here(&f.file)
-                .is_some_and(|pack| pack.bytes == f.bytes && !self.model_updates.differs(pack, f))
+                .is_some_and(|pack| pack.bytes == f.size() && !self.model_updates.differs(pack, f))
         });
         let older = [file, &with_owner]
             .into_iter()
@@ -592,8 +655,17 @@ impl Launcher {
         let Offer { label, wanted, .. } = self.offer(file, cx);
         let verdict = self.verdict(file, cx);
         let dir = self.config.models_dir(engine);
+        let what = match () {
+            _ if packs::is_draft(&file.file) => {
+                Some("Draft model: makes the model it is for write faster")
+            }
+            _ if packs::is_projector(&file.file) => {
+                Some("Image reader: comes with a model by itself")
+            }
+            _ => None,
+        };
         let is_too_large = wanted.is_some()
-            && system::free_disk_bytes(&dir).is_some_and(|free| free < file.bytes + SPARE_BYTES);
+            && system::free_disk_bytes(&dir).is_some_and(|free| free < file.size() + SPARE_BYTES);
         h_flex()
             .gap(px(16.))
             .justify_between()
@@ -602,10 +674,19 @@ impl Launcher {
                     .flex_1()
                     .min_w_0()
                     .child(ui::description(format!(
-                        "{} · {}",
+                        "{} · {}{}",
                         file.path,
-                        gib(file.bytes)
+                        gib(file.size()),
+                        match file.later.len() {
+                            0 => String::new(),
+                            later => format!(" in {} files", later + 1),
+                        }
                     )))
+                    .children(what.map(|what| {
+                        ui::text(div(), ui::CAPTION)
+                            .text_color(ui::color::text_muted())
+                            .child(what)
+                    }))
                     .children(verdict.map(|(fit, why)| {
                         ui::text(div(), ui::CAPTION)
                             .text_color(hub_fit::color(fit))

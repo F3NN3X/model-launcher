@@ -1,6 +1,6 @@
-//! What Basalt's models accept and run best with. Each kind of model takes other
-//! settings, and Basalt refuses to start with one that its model does not know.
-//! The kind is read from the start of the model file.
+//! What Basalt's and llama.cpp's models accept and run best with. Each kind of
+//! model takes other settings, and Basalt refuses to start with one that its
+//! model does not know. The kind is read from the start of the model file.
 
 use std::{
     collections::HashMap,
@@ -14,6 +14,7 @@ use std::{
 use crate::{
     engine::Engine,
     fit::Pc,
+    gguf,
     preset::{Choice as _, ContextSize, Drafter, Kv, NATIVE_CONTEXT, Preset, Vision},
 };
 
@@ -93,6 +94,7 @@ const FAMILIES: &[Family] = &[
         ..family("glm5next", &[])
     },
     family("mistral5", &[Kv::Fp8, Kv::Int8]),
+    family(GGUF, &[Kv::Q8, Kv::F16, Kv::Q4]),
     Family {
         kv_bytes: &[
             (Kv::Int8, 7_066),
@@ -103,6 +105,14 @@ const FAMILIES: &[Family] = &[
         ..family("museglimmer", &[Kv::Int8, Kv::Nvfp4, Kv::Fp8, Kv::Fp16])
     },
 ];
+
+/// Every model of llama.cpp's, as it takes the same settings for all.
+const GGUF: &str = "gguf";
+/// llama.cpp takes the memory for all of it at the start.
+const USUAL_GGUF_CONTEXT: u32 = 131_072;
+/// Long enough for chats and short coding sessions, where the video memory is
+/// too small or not known.
+const MODEST_CONTEXT: u32 = 32_768;
 
 /// The one mixture of experts that cannot keep some of them in RAM.
 const ALL_ON_CARD: &str = "qwen35moe";
@@ -117,10 +127,14 @@ pub struct Traits {
     dflash2: bool,
     mtp: bool,
     dmtp: bool,
+    /// A draft model for it is in a file beside it.
+    draft: bool,
     /// Bytes of the experts; 0 for a dense model.
     experts: u64,
     /// Bytes of everything but the image reader, which waits in RAM.
     weights: u64,
+    /// Bytes per token of an uncompressed KV cache, where the file tells.
+    kv_bytes: u64,
 }
 
 /// Qwen4 35B, which the app was made for: for a file that cannot be read.
@@ -133,8 +147,10 @@ impl Default for Traits {
             dflash2: true,
             mtp: true,
             dmtp: false,
+            draft: false,
             experts: 18_119_557_120,
             weights: 34_384_266_047,
+            kv_bytes: 0,
         }
     }
 }
@@ -146,7 +162,8 @@ impl Traits {
 
     /// Whether the same settings suit both.
     pub fn is_kin(&self, other: &Self) -> bool {
-        self.arch == other.arch && self.has_experts() == other.has_experts()
+        // Two of llama.cpp's can be as different as any.
+        self.arch != GGUF && self.arch == other.arch && self.has_experts() == other.has_experts()
     }
 
     pub fn has_table(&self) -> bool {
@@ -155,6 +172,22 @@ impl Traits {
 
     pub fn has_one_slot(&self) -> bool {
         self.family().is_some_and(|family| family.one_slot)
+    }
+
+    pub fn with_vision(self, vision: bool) -> Self {
+        Self { vision, ..self }
+    }
+
+    pub fn with_draft(self, draft: bool) -> Self {
+        Self { draft, ..self }
+    }
+
+    fn engine(&self) -> Engine {
+        if self.arch == GGUF {
+            Engine::LlamaCpp
+        } else {
+            Engine::Basalt
+        }
     }
 
     pub fn can_see(&self) -> bool {
@@ -182,6 +215,16 @@ impl Traits {
         let Some(family) = self.family() else {
             return vec![Drafter::Own];
         };
+        if self.arch == GGUF {
+            return [
+                (self.draft, Drafter::File),
+                (true, Drafter::Off),
+                (self.mtp, Drafter::Mtp),
+            ]
+            .into_iter()
+            .filter_map(|(has, drafter)| has.then_some(drafter))
+            .collect();
+        }
         let named = family.names_drafter;
         [
             // Basalt picks DMTP by itself where a model has it.
@@ -264,6 +307,9 @@ impl Traits {
     /// The longest usual context, and the best KV cache that fits with it.
     fn best_memory(&self, pc: Option<Pc>) -> (ContextSize, Kv) {
         let best = self.kvs()[0];
+        if self.arch == GGUF {
+            return (self.gguf_context(best, pc), best);
+        }
         let longest = ContextSize(USUAL_CONTEXT.min(self.context));
         let kv_bytes = self.family().map_or(&[][..], |family| family.kv_bytes);
         let must_fit = !self.has_experts() || self.arch == ALL_ON_CARD;
@@ -271,7 +317,7 @@ impl Traits {
             return (longest, best);
         };
         let room = pc.vram.saturating_sub(self.weights + BESIDE);
-        let mut contexts = ContextSize::offered(Engine::Basalt, self);
+        let mut contexts = ContextSize::offered(self.engine(), self);
         contexts.retain(|context| *context <= longest);
         contexts.reverse();
         let fits = |context: ContextSize, kv: Kv| {
@@ -287,7 +333,32 @@ impl Traits {
     }
 }
 
-/// What the model file at `path` says; `None` if it is not one of Basalt's.
+impl Traits {
+    /// The longest usual context that the card has room for beside the model.
+    /// llama.cpp starts with any, but runs more of the model from RAM then.
+    fn gguf_context(&self, kv: Kv, pc: Option<Pc>) -> ContextSize {
+        let room = pc.map_or(0, |pc| pc.vram.saturating_sub(self.weights + BESIDE));
+        let per_token = (self.kv_bytes as f64 * kv.share()) as u64;
+        let fits = |context: &ContextSize| {
+            context.0 <= MODEST_CONTEXT
+                || context.0 <= USUAL_GGUF_CONTEXT
+                    && per_token > 0
+                    && u64::from(context.0) * per_token <= room
+        };
+        let sizes = ContextSize::offered(Engine::LlamaCpp, self);
+        let best = sizes.into_iter().rfind(fits);
+        best.unwrap_or(ContextSize(self.context))
+    }
+
+    /// The video memory that `preset` takes with all of it on the card, where the
+    /// engine would run the rest from RAM.
+    pub fn whole(&self, preset: &Preset) -> u64 {
+        let per_token = self.kv_bytes as f64 * preset.kv.share();
+        self.weights + BESIDE + (f64::from(preset.context.0) * per_token) as u64
+    }
+}
+
+/// What the model file at `path` says; `None` if it says nothing known.
 pub fn traits(path: &Path) -> Option<Traits> {
     type Seen = HashMap<PathBuf, (u64, Option<SystemTime>, Option<Traits>)>;
     static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
@@ -314,6 +385,9 @@ fn read(path: &Path, len: u64) -> Option<Traits> {
     let mut file = File::open(path).ok()?;
     let mut head = Vec::new();
     file.by_ref().take(64 << 10).read_to_end(&mut head).ok()?;
+    if head.starts_with(gguf::MAGIC) {
+        return read_gguf(path, len);
+    }
     if !head.starts_with(b"BASALTMF") {
         return None;
     }
@@ -356,12 +430,30 @@ fn read(path: &Path, len: u64) -> Option<Traits> {
         dflash2: size_of("dflash2") > 0,
         mtp: size_of("mtp/") > 0,
         dmtp: size_of("dmtp") > 0,
+        draft: false,
         experts: sections
             .iter()
             .find(|(name, ..)| name == "experts")
             .map_or(0, |(.., bytes)| *bytes),
         weights: len.saturating_sub(vision),
+        kv_bytes: 0,
         arch: arch.into(),
+    })
+}
+
+fn read_gguf(path: &Path, len: u64) -> Option<Traits> {
+    let facts = gguf::read(path)?;
+    Some(Traits {
+        arch: GGUF.into(),
+        context: facts.context.unwrap_or(USUAL_CONTEXT),
+        vision: false,
+        dflash2: false,
+        mtp: facts.has_mtp,
+        dmtp: false,
+        draft: false,
+        experts: if facts.has_experts { len } else { 0 },
+        weights: len,
+        kv_bytes: facts.kv_bytes,
     })
 }
 
@@ -500,6 +592,52 @@ mod tests {
         assert_eq!(best(20), (262_144, Kv::Int8));
         assert_eq!(best(22), (262_144, Kv::Nvfp4));
         assert_eq!(best(40).0, 32_768);
+    }
+
+    #[test]
+    fn a_gguf_model_gets_what_llama_cpp_takes_and_the_card_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        let numbers = [
+            ("block_count", 40),
+            ("context_length", 131_072),
+            ("attention.head_count_kv", 8),
+            ("attention.key_length", 128),
+            ("attention.value_length", 128),
+        ];
+        std::fs::write(&path, gguf::tests::file("llama", &numbers)).unwrap();
+        let small = traits(&path).unwrap();
+        let was = Preset {
+            engine: Engine::LlamaCpp,
+            ..Preset::default()
+        };
+        let best = |traits: &Traits, pc| {
+            let best = traits.best(&was, pc);
+            assert_eq!((best.kv, best.drafter), (Kv::Q8, Drafter::Off));
+            best.context.0
+        };
+        assert_eq!(best(&small, Some(RTX_5090)), 131_072);
+        let short = Preset {
+            context: ContextSize(8_192),
+            kv: Kv::Q8,
+            ..Preset::default()
+        };
+        let long = Preset {
+            context: ContextSize(131_072),
+            ..short.clone()
+        };
+        assert!(small.whole(&short) > small.weights);
+        assert!(small.whole(&long) > small.whole(&short) + GIB);
+        assert_eq!(best(&small, None), 32_768);
+        // 87 kB for each token, and room for 7.8 GiB of them.
+        let large = Traits {
+            weights: 21 * GIB,
+            ..small.clone()
+        };
+        assert_eq!(best(&large, Some(RTX_5090)), 65_536);
+        assert_eq!(small.settled(&was).vision, Vision::Off);
+        let sees = small.with_vision(true);
+        assert_eq!(sees.settled(&was).vision, Vision::Dynamic);
     }
 
     #[test]

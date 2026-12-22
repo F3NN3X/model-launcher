@@ -9,7 +9,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
+    AnyElement, Context, Div, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
     Window, div, px,
 };
 
@@ -28,7 +28,7 @@ const NARROW: f32 = 180.;
 impl Launcher {
     pub(super) fn preset_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let (f, p) = (&self.fields, self.config.preset());
-        let running = self.server.read(cx).launch().is_some();
+        let running = self.servers.any_runs(cx);
         let header = ui::page_header(
             p.name.clone(),
             "Changes are saved as you make them and used at the next start",
@@ -82,6 +82,7 @@ impl Launcher {
                 h_flex().children(button),
             )
         });
+        let is_remote = p.engine == Engine::Other;
         let model = [
             ui::row(
                 "Preset name",
@@ -90,15 +91,22 @@ impl Launcher {
                     .w(px(WIDE))
                     .child(Input::new(&f.name).aria_label("Preset name")),
             ),
-            ui::row(
-                "Model",
-                Some(self.model_about()),
-                div().w(px(WIDE)).child(
-                    Select::new(&f.model)
-                        .accessibility_label("Model")
-                        .placeholder("Choose a model"),
-                ),
-            ),
+            if is_remote {
+                fixed_row(
+                    "Model",
+                    format!("{} on the server at {}", p.model, p.server),
+                )
+            } else {
+                ui::row(
+                    "Model",
+                    Some(self.model_about()),
+                    div().w(px(WIDE)).child(
+                        Select::new(&f.model)
+                            .accessibility_label("Model")
+                            .placeholder("Choose a model"),
+                    ),
+                )
+            },
         ];
         let model = ui::card(model.into_iter().chain(memory_row));
 
@@ -112,8 +120,8 @@ impl Launcher {
         let is_basalt = p.engine == Engine::Basalt;
         let basalt_only = |row: AnyElement| is_basalt.then_some(row);
         let has_kv_choice = !is_basalt || traits.kvs().len() > 1;
+        let context = choice_row("Context", &f.context, p.context, p.engine);
         let memory = [
-            Some(choice_row("Context", &f.context, p.context, p.engine)),
             Some(if has_kv_choice {
                 ui::row(
                     "KV cache",
@@ -150,20 +158,29 @@ impl Launcher {
             )),
         ];
 
-        let sees = packs::can_see(&p.model) && (!is_basalt || traits.can_see());
-        let drafting = if p.effective_drafter() == p.drafter {
+        let is_llama = p.engine == Engine::LlamaCpp;
+        let sees =
+            is_remote || packs::can_see(&p.model) && (p.engine.is_ninfer() || traits.can_see());
+        let drafting = if is_llama && traits.drafters().len() == 1 {
+            fixed_row("Drafting", "This model has no layers or draft model for it")
+        } else if p.effective_drafter() == p.drafter {
             choice_row("Drafting", &f.drafter, p.drafter, p.engine)
         } else {
             fixed_row("Drafting", "This model only has MTP")
         };
+        let vision = if sees {
+            choice_row("Vision", &f.vision, p.vision, p.engine)
+        } else if is_llama {
+            fixed_row(
+                "Vision",
+                "Text only: there is no image reader (mmproj file) for this model",
+            )
+        } else {
+            fixed_row("Vision", "This model only reads text")
+        };
         let requests = [
             // NInfer-all decides this by itself.
             (p.engine != Engine::NinferAll).then_some(drafting),
-            Some(if sees {
-                choice_row("Vision", &f.vision, p.vision, p.engine)
-            } else {
-                fixed_row("Vision", "This model only reads text")
-            }),
             Some(if is_basalt && traits.has_one_slot() {
                 fixed_row("Requests at once", "This model answers one at a time")
             } else {
@@ -185,23 +202,84 @@ impl Launcher {
                 .child(Input::new(&f.extra_options).aria_label("Extra options")),
         );
 
-        v_flex()
+        let page = v_flex()
             .gap(px(24.))
             .child(header)
-            .child(ui::section("Model", None, model))
-            .child(ui::section(
-                "Memory",
-                None,
-                ui::card(memory.into_iter().flatten()),
-            ))
-            .child(ui::section(
-                "Requests",
-                None,
-                ui::card(requests.into_iter().flatten()),
-            ))
-            .child(ui::section("Advanced", None, ui::card([extra])))
-            .child(self.speed_section(cx))
-            .into_any_element()
+            .child(model)
+            .child(ui::card([context, vision]))
+            .child(self.speed_section(cx));
+        let is_open = self.open_parts.contains("preset");
+        let more = ui::fold(
+            "preset",
+            "More settings",
+            if is_remote {
+                "Model id"
+            } else {
+                "Memory, drafting, requests at once, model id"
+            },
+            is_open,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_part("preset", cx)));
+        let page = page.child(more);
+        if !is_open {
+            return page.into_any_element();
+        }
+        let shared = &self.config.model_id;
+        let own_id = ui::row(
+            "Model id",
+            Some(
+                match p.own_id.is_empty() {
+                    true => format!("Shares {shared}, so it takes the place of a preset that runs. Give it one of its own to run beside the others"),
+                    false => "Runs beside the others. Apps pick it by this name".into(),
+                }
+                .into(),
+            ),
+            div()
+                .w(px(NARROW))
+                .child(Input::new(&f.own_id).aria_label("Model id of its own")),
+        );
+        if is_remote {
+            return page.child(ui::card([own_id])).into_any_element();
+        }
+        let advice = is_llama.then(|| self.advice_rows(cx));
+        let apps = std::iter::once(own_id)
+            .chain(advice.into_iter().flatten())
+            .chain([extra]);
+        page.child(ui::section(
+            "Memory",
+            None,
+            ui::card(memory.into_iter().flatten()),
+        ))
+        .child(ui::section(
+            "Requests",
+            None,
+            ui::card(requests.into_iter().flatten()),
+        ))
+        .child(ui::section("Advanced", None, ui::card(apps)))
+        .into_any_element()
+    }
+
+    pub(super) fn toggle_part(&mut self, part: &'static str, cx: &mut Context<Self>) {
+        if !self.open_parts.remove(part) {
+            self.open_parts.insert(part);
+        }
+        cx.notify();
+    }
+
+    /// A part of a page that is only shown when it is folded out.
+    pub(super) fn fold(
+        &self,
+        part: &'static str,
+        title: &'static str,
+        about: &'static str,
+        cx: &mut Context<Self>,
+        body: impl FnOnce(&Self, &mut Context<Self>) -> Div,
+    ) -> Div {
+        let is_open = self.open_parts.contains(part);
+        let row = ui::fold(part, title, about, is_open)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_part(part, cx)));
+        let body = is_open.then(|| body(self, cx));
+        v_flex().gap(px(8.)).child(row).children(body)
     }
 
     fn model_about(&self) -> SharedString {
@@ -269,7 +347,7 @@ fn choice_row<T: Choice>(
 }
 
 /// A setting the model leaves no choice in.
-fn fixed_row(title: &'static str, why: &'static str) -> AnyElement {
+fn fixed_row(title: &'static str, why: impl Into<SharedString>) -> AnyElement {
     ui::row(title, Some(why.into()), div())
 }
 

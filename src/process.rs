@@ -222,10 +222,12 @@ mod tests {
             port: 0,
             public_port: 0,
             model: LocalModel {
+                id: String::new(),
                 port: 0,
                 context: 0,
                 vision: false,
             },
+            remote: None,
         }
     }
 

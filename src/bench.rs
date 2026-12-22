@@ -10,12 +10,12 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::apps::MODEL_ID;
-
 const LIMIT: Duration = Duration::from_secs(300);
 /// Enough lines for about 8,000 tokens.
 const LINES: usize = 400;
 const ANSWER: u32 = 600;
+/// The shortest context that both fit in, however a model counts its tokens.
+pub const CONTEXT: u32 = 16_384;
 
 /// What a test of a preset found.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,15 +30,16 @@ pub struct Speed {
     pub settings: String,
 }
 
-/// Tokens read and written per second by the server at `url`.
-pub fn run(url: &str) -> Result<(f32, f32)> {
+/// Tokens read and written per second by the server at `url`, which
+/// serves it as `model`.
+pub fn run(url: &str, model: &str) -> Result<(f32, f32)> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(LIMIT))
         .build()
         .into();
     let ask = |prompt: &str, answer: u32| {
         let body = json!({
-            "model": MODEL_ID,
+            "model": model,
             "messages": [{ "role": "user", "content": prompt }],
             "max_tokens": answer,
             "temperature": 0,

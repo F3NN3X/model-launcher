@@ -72,9 +72,7 @@ impl Launcher {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match started {
-                Ok(()) => this
-                    .server
-                    .update(cx, |server, cx| server.stop_and_quit(cx)),
+                Ok(()) => this.quit(cx),
                 Err(err) => {
                     this.app_update = AppUpdate::Here(update);
                     let note = format!("The update was not installed: {err:#}");
@@ -88,7 +86,7 @@ impl Launcher {
     }
 
     pub(super) fn app_version_row(&self, cx: &Context<Self>) -> AnyElement {
-        let runs = self.server.read(cx).launch().is_some();
+        let runs = self.servers.any_runs(cx);
         let about: SharedString = match &self.app_update {
             AppUpdate::Unknown | AppUpdate::Looking => "Looking for a newer version…".into(),
             AppUpdate::Newest => "This is the newest version".into(),

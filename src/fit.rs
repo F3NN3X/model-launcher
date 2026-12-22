@@ -77,6 +77,10 @@ pub fn judge(
         return None;
     }
     let Some(pc) = pc else {
+        if engine == Engine::LlamaCpp {
+            let why = "No NVIDIA card was found, so it runs on another card or the processor";
+            return Some((Fit::Maybe, why.into()));
+        }
         return Some((Fit::No, "No NVIDIA card was found".into()));
     };
     let name = format!("{repo}/{file}").to_lowercase().replace('_', "-");
@@ -87,12 +91,13 @@ pub fn judge(
     let weights = bytes.saturating_sub(table_inside(engine, &name, bytes));
     let experts = has_experts(&name);
     // Of Basalt's mixtures only this one must be on the card as a whole.
-    let can_use_ram = experts
-        && match engine {
-            Engine::Basalt => !name.contains("qwen3.6-35b-a3b"),
-            Engine::Ninfer => false,
-            Engine::NinferAll => true,
-        };
+    let can_use_ram = engine == Engine::LlamaCpp
+        || experts
+            && match engine {
+                Engine::Basalt => !name.contains("qwen3.6-35b-a3b"),
+                Engine::Ninfer => false,
+                Engine::NinferAll | Engine::LlamaCpp | Engine::Other => true,
+            };
     let doubt = made_for_another(engine, &name, pc);
     let with_ram = pc.vram + pc.ram.saturating_sub(RAM_SPARE);
     let verdict = if weights + ROOM <= pc.vram {
@@ -104,6 +109,9 @@ pub fn judge(
         let how = match engine {
             Engine::NinferAll => {
                 "Too large for the card: add --expert-residency host to the preset's options to keep part in RAM, which is slower"
+            }
+            Engine::LlamaCpp if !experts => {
+                "Too large for the card, so part of it runs on the processor, which is much slower"
             }
             _ => "Too large for the card, so part of it runs from RAM, which is slower",
         };
@@ -141,20 +149,15 @@ const DESKTOP: u64 = 2 * GIB;
 fn memory_of(preset: &Preset, bytes: u64) -> Option<u64> {
     let engine = preset.engine;
     let name = preset.model.to_lowercase().replace('_', "-");
-    if engine != Engine::Ninfer && has_experts(&name) {
+    // llama.cpp keeps in RAM what does not fit.
+    if engine == Engine::LlamaCpp || engine != Engine::Ninfer && has_experts(&name) {
         return None;
     }
     let weights = bytes.saturating_sub(table_inside(engine, &name, bytes));
     if engine == Engine::Basalt {
         return Some(weights + ENGINE);
     }
-    let share = match preset.effective_kv() {
-        Kv::Nvfp4 => 0.28,
-        Kv::K8v4 => 0.4,
-        Kv::Int8 | Kv::Fp8 => 0.52,
-        Kv::Fp16 | Kv::Bf16 | Kv::Auto => 1.,
-    };
-    let kv = (u64::from(preset.context.0) * KV_BYTES) as f64 * share;
+    let kv = (u64::from(preset.context.0) * KV_BYTES) as f64 * preset.effective_kv().share();
     let vision = if preset.has_vision() { GIB } else { 0 };
     Some(weights + kv as u64 + vision + ENGINE)
 }
@@ -172,10 +175,16 @@ pub fn shortage(preset: &Preset, bytes: u64, pc: Pc, free: Option<u64>) -> Optio
     }
     let free = free.filter(|free| needed > *free)?;
     Some(format!(
-        "Needs about {} of video memory, and other apps leave only {} free",
+        "Needs about {} of video memory, and other apps and models leave only {} free",
         gib(needed),
         gib(free)
     ))
+}
+
+/// Whether other models leave less than the `whole` of one free. One that is too
+/// large for the card by itself needs all there is.
+pub fn is_crowded(whole: u64, pc: Pc, free: u64) -> bool {
+    whole.min(pc.vram.saturating_sub(DESKTOP + ENGINE)) > free
 }
 
 /// `preset` with settings that fit the card, changed no more than needed: first
@@ -205,17 +214,18 @@ pub fn fitted(preset: &Preset, bytes: u64, pc: Pc) -> Preset {
     changed.unwrap_or_else(|| preset.clone())
 }
 
-/// The engine to start with on this PC, and why; `None` if none runs on it.
-pub fn recommended(pc: Option<Pc>, has_cublas: bool) -> Option<(Engine, &'static str)> {
-    let pc = pc?;
+/// The engine to start with on this PC, and why.
+pub fn recommended(pc: Option<Pc>, has_cublas: bool) -> (Engine, &'static str) {
+    let Some(pc) = pc.filter(|pc| card_suits(Engine::NinferAll, *pc).is_ok()) else {
+        return (Engine::LlamaCpp, "Runs on any card, or without one");
+    };
     if has_cublas && card_suits(Engine::Basalt, pc).is_ok() {
-        return Some((Engine::Basalt, "The fastest on RTX 50 cards"));
+        return (Engine::Basalt, "The fastest on RTX 50 cards");
     }
-    card_suits(Engine::NinferAll, pc).ok()?;
-    Some((
+    (
         Engine::NinferAll,
         "Runs on your card without anything else to install",
-    ))
+    )
 }
 
 /// Whether the engine runs on the card at all, by its own requirements.
@@ -240,8 +250,8 @@ fn made_for_another(engine: Engine, name: &str, pc: Pc) -> Option<&'static str> 
 }
 
 fn table_inside(engine: Engine, name: &str, bytes: u64) -> u64 {
-    // NInfer-all has them in files of their own.
-    if engine == Engine::NinferAll {
+    // NInfer-all has them in files of their own, and llama.cpp's differ in size.
+    if matches!(engine, Engine::NinferAll | Engine::LlamaCpp) {
         return 0;
     }
     TABLES
@@ -320,6 +330,16 @@ mod tests {
     }
 
     #[test]
+    fn llama_cpp_runs_what_the_card_and_ram_hold() {
+        let on = |name, gib| fit(Engine::LlamaCpp, name, gib, RTX_5090);
+        assert_eq!(on("a-27b-Q4_K_M.gguf", 17.), Fit::Works);
+        assert_eq!(on("a-70b-Q4_K_M.gguf", 42.), Fit::Maybe);
+        assert_eq!(on("a-400b-Q4_K_M.gguf", 220.), Fit::No);
+        let without = judge(Engine::LlamaCpp, "o/r", "a.gguf", 1, None);
+        assert_eq!(without.unwrap().0, Fit::Maybe);
+    }
+
+    #[test]
     fn settings_are_made_to_fit_the_card() {
         let swift = Preset {
             engine: Engine::Ninfer,
@@ -360,18 +380,24 @@ mod tests {
             ..fork
         };
         assert_eq!(shortage(&experts, 40 * GIB, rtx_4090, None), None);
+        // But slower than it could be, while another model holds the card.
+        assert!(is_crowded(40 * GIB, rtx_4090, 9 * GIB));
+        assert!(!is_crowded(40 * GIB, rtx_4090, 22 * GIB));
+        assert!(!is_crowded(8 * GIB, rtx_4090, 9 * GIB));
     }
 
     #[test]
     fn the_engine_to_start_with_runs_on_the_card() {
-        let engine = |pc, has_cublas| recommended(pc, has_cublas).map(|(engine, _)| engine);
-        assert_eq!(engine(Some(RTX_5090), true), Some(Engine::Basalt));
-        assert_eq!(engine(Some(RTX_5090), false), Some(Engine::NinferAll));
+        let engine = |pc, has_cublas| recommended(pc, has_cublas).0;
+        assert_eq!(engine(Some(RTX_5090), true), Engine::Basalt);
+        assert_eq!(engine(Some(RTX_5090), false), Engine::NinferAll);
         let old = Pc {
             compute: (5, 2),
             ..RTX_5090
         };
-        assert_eq!((engine(Some(old), true), engine(None, true)), (None, None));
+        // The others need a newer card from NVIDIA.
+        assert_eq!(engine(Some(old), true), Engine::LlamaCpp);
+        assert_eq!(engine(None, true), Engine::LlamaCpp);
     }
 
     #[test]

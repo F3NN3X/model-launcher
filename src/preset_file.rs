@@ -33,7 +33,12 @@ pub fn read(text: &str) -> Result<Vec<Preset>> {
             preset.name
         );
     }
-    Ok(file.presets.iter().map(without_speed).collect())
+    // The template is in a file of the other computer.
+    let local = |preset| Preset {
+        template: None,
+        ..without_speed(preset)
+    };
+    Ok(file.presets.iter().map(local).collect())
 }
 
 fn without_speed(preset: &Preset) -> Preset {

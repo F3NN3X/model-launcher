@@ -32,6 +32,8 @@ pub struct Release {
     pub date: String,
     pub notes: String,
     pub archive: Wanted,
+    /// A second one to unpack into the same folder.
+    pub more: Option<Wanted>,
 }
 
 /// A release on GitHub.
@@ -63,6 +65,7 @@ impl Asset {
             repo: "github.com".into(),
             sha256: sha256.into(),
             replaces: false,
+            later: Vec::new(),
             path: self.browser_download_url,
             file: self.name,
             bytes: self.size,
@@ -82,12 +85,19 @@ fn repository(engine: Engine) -> &'static str {
         Engine::Basalt => "jesdga95/basalt",
         Engine::Ninfer => "natpate/ninfer-windows",
         Engine::NinferAll => "iamwavecut/ninfer-all",
+        Engine::LlamaCpp => "ggml-org/llama.cpp",
+        // Not one that can be asked for.
+        Engine::Other => "",
     }
 }
 
 /// The newest release in `repository`.
 pub fn ask(repository: &str) -> Result<Answer> {
-    let url = format!("{}/repos/{repository}/releases/latest", site());
+    ask_for(repository, "latest")
+}
+
+fn ask_for(repository: &str, release: &str) -> Result<Answer> {
+    let url = format!("{}/repos/{repository}/releases/{release}", site());
     serde_json::from_reader(hub::open_url(&url, 0).context("ask GitHub")?)
         .context("read GitHub's answer")
 }
@@ -95,14 +105,44 @@ pub fn ask(repository: &str) -> Result<Answer> {
 /// The newest release of `engine` for a card of this compute capability.
 pub fn latest(engine: Engine, compute: Option<(i32, i32)>) -> Result<Release> {
     let answer = ask(repository(engine))?;
-    let asset = pick(engine, &answer.assets, compute)?;
+    let assets = match engine {
+        Engine::LlamaCpp => builds_of(&answer)?,
+        _ => answer.assets,
+    };
+    let asset = pick(engine, &assets, compute)?;
+    let more = runtime_of(&asset, &assets).map(Asset::wanted).transpose()?;
     Ok(Release {
         engine,
         version: answer.tag_name.trim_start_matches('v').into(),
         date: answer.published_at.chars().take(10).collect(),
         notes: answer.html_url,
         archive: asset.wanted()?,
+        more,
     })
+}
+
+/// llama.cpp has builds several times a day, and a version now and then, which
+/// only names the build that it is.
+fn builds_of(version: &Answer) -> Result<Vec<Asset>> {
+    let note = version
+        .assets
+        .iter()
+        .find(|asset| asset.name == "nightly-tag.txt")
+        .context("The newest llama.cpp does not name its build")?;
+    let mut tag = String::new();
+    hub::open_url(&note.browser_download_url, 0)?
+        .take(64)
+        .read_to_string(&mut tag)?;
+    let tag = tag.trim();
+    ensure!(is_plain(tag), "The newest llama.cpp names no build");
+    Ok(ask_for(repository(Engine::LlamaCpp), &format!("tags/{tag}"))?.assets)
+}
+
+/// The CUDA files that a build of llama.cpp needs, which come by themselves.
+fn runtime_of(build: &Asset, assets: &[Asset]) -> Option<Asset> {
+    let (_, kind) = build.name.split_once("-bin-win-cuda-")?;
+    let name = format!("cudart-llama-bin-win-cuda-{kind}");
+    assets.iter().find(|asset| asset.name == name).cloned()
 }
 
 /// The archive for this PC.
@@ -115,6 +155,18 @@ fn pick(engine: Engine, assets: &[Asset], compute: Option<(i32, i32)>) -> Result
                 && asset.name.ends_with(".7z.001")
                 && compute.is_some_and(|compute| lists_card(&asset.name, compute))
         }
+        // CUDA 13 left out the cards before the RTX 20.
+        Engine::LlamaCpp => {
+            let kind = match compute {
+                Some(compute) if compute >= (7, 5) => "-bin-win-cuda-13",
+                Some(compute) if compute >= (5, 0) => "-bin-win-cuda-12",
+                _ => "-bin-win-vulkan-",
+            };
+            asset.name.starts_with("llama-")
+                && asset.name.contains(kind)
+                && asset.name.ends_with("-x64.zip")
+        }
+        Engine::Other => false,
     };
     let asset = assets
         .iter()
@@ -174,7 +226,9 @@ pub fn remove(engine: Engine, version: &str) -> Result<()> {
 pub fn exe(engine: Engine, dir: &Path) -> PathBuf {
     match engine {
         Engine::Basalt => dir.join("bin").join("basalt.exe"),
-        _ => dir.join("ninfer-serve.exe"),
+        Engine::Ninfer | Engine::NinferAll => dir.join("ninfer-serve.exe"),
+        Engine::LlamaCpp => dir.join("llama-server.exe"),
+        Engine::Other => PathBuf::new(),
     }
 }
 
@@ -183,11 +237,12 @@ pub fn downloads(engine: Engine) -> PathBuf {
     root(engine)
 }
 
-/// Download, check, unpack and set up `version` from `archive`.
+/// Download, check, unpack and set up `version` from `archive`, and `more`.
 pub fn install(
     engine: Engine,
     version: &str,
     archive: &Wanted,
+    more: Option<&Wanted>,
     control: &Control,
     pause: std::time::Duration,
 ) -> Result<End> {
@@ -196,20 +251,35 @@ pub fn install(
         "The version {version:?} cannot be a folder name"
     );
     let root = root(engine);
-    let loaded = root.join(&archive.file);
-    // Left by a try that ended while unpacking.
-    transfer::remove(&loaded)?;
-    let open = |from| hub::open_url(&archive.path, from);
-    if transfer::download(archive, &root, control, open, pause)? == End::Stopped {
-        return Ok(End::Stopped);
+    for wanted in std::iter::once(archive).chain(more) {
+        let loaded = root.join(&wanted.file);
+        // Left by a try that ended later; it was checked then.
+        if loaded
+            .metadata()
+            .is_ok_and(|meta| meta.len() == wanted.bytes)
+        {
+            control.begin_next(wanted.bytes);
+            continue;
+        }
+        transfer::remove(&loaded)?;
+        let open = |file: &Wanted, from| hub::open_url(&file.path, from);
+        if transfer::download(wanted, &root, control, open, pause)? == End::Stopped {
+            return Ok(End::Stopped);
+        }
+        control.begin_next(wanted.bytes);
     }
     control.begin_setup();
     let dir = dir(engine, version);
     if dir.exists() {
         fs::remove_dir_all(&dir).with_context(|| format!("delete {}", dir.display()))?;
     }
-    unpack(&loaded, &dir)?;
-    transfer::remove(&loaded)?;
+    unpack(&root.join(&archive.file), &dir)?;
+    if let Some(more) = more {
+        extract(&root.join(&more.file), &dir)?;
+    }
+    for wanted in std::iter::once(archive).chain(more) {
+        transfer::remove(&root.join(&wanted.file))?;
+    }
     ensure!(
         exe(engine, &dir).is_file(),
         "The archive has no {}",
@@ -240,16 +310,7 @@ fn unpack(archive: &Path, dir: &Path) -> Result<()> {
         fs::remove_dir_all(&temp)?;
     }
     fs::create_dir_all(&temp)?;
-    // Windows' own, which reads zip and 7z and keeps inside the folder.
-    let tar = PathBuf::from(std::env::var_os("SystemRoot").context("no SystemRoot")?)
-        .join("System32")
-        .join("tar.exe");
-    run(Command::new(tar)
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(&temp))
-    .context("unpack the archive")?;
+    extract(archive, &temp)?;
     let entries: Vec<PathBuf> = fs::read_dir(&temp)?
         .map(|entry| Ok(entry?.path()))
         .collect::<Result<_>>()?;
@@ -261,6 +322,14 @@ fn unpack(archive: &Path, dir: &Path) -> Result<()> {
         _ => fs::rename(&temp, dir)?,
     }
     Ok(())
+}
+
+fn extract(archive: &Path, dir: &Path) -> Result<()> {
+    // Windows' own, which reads zip and 7z and keeps inside the folder.
+    let tar = PathBuf::from(std::env::var_os("SystemRoot").context("no SystemRoot")?)
+        .join("System32")
+        .join("tar.exe");
+    run(Command::new(tar).arg("-xf").arg(archive).arg("-C").arg(dir)).context("unpack the archive")
 }
 
 /// Basalt's server is in Python; uv makes the environment its lock file names.
@@ -296,7 +365,7 @@ fn uv() -> Result<PathBuf> {
         .wanted()?;
     let loaded = home.join(&asset.file);
     transfer::remove(&loaded)?;
-    let open = |from| hub::open_url(&asset.path, from);
+    let open = |file: &Wanted, from| hub::open_url(&file.path, from);
     let pause = std::time::Duration::from_millis(500);
     transfer::download(&asset, &home, &Control::default(), open, pause)?;
     unpack(&loaded, &home.join("uv"))?;
@@ -345,6 +414,18 @@ pub fn version_of(engine: Engine, dir: &Path) -> Option<String> {
             let text = fs::read_to_string(dir.join("BUILD-INFO.json")).ok()?;
             serde_json::from_str::<Info>(&text).ok()?.version
         }
+        // "version: 1.2.0-dev (build 13593, commit 3d945ca5d)"
+        Engine::LlamaCpp => {
+            let output = Command::new(exe)
+                .arg("--version")
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            let text = String::from_utf8(output.stderr).ok()?;
+            let (_, version) = text.split_once("version: ")?;
+            version.lines().next()?.into()
+        }
+        Engine::Other => return None,
     };
     let version = version.trim().trim_start_matches('v');
     (!version.is_empty()).then(|| version.to_string())
@@ -456,6 +537,27 @@ mod tests {
         ]);
         let size = |engine| pick(engine, &all, None).unwrap().size;
         assert_eq!((size(Engine::Basalt), size(Engine::Ninfer)), (2, 3));
+    }
+
+    #[test]
+    fn llama_cpp_has_a_build_for_every_card() {
+        let all = assets(&[
+            ("cudart-llama-bin-win-cuda-12.4-x64.zip", 1),
+            ("cudart-llama-bin-win-cuda-13.5-x64.zip", 2),
+            ("llama-b13368-bin-win-cpu-x64.zip", 3),
+            ("llama-b13368-bin-win-cuda-12.4-x64.zip", 4),
+            ("llama-b13368-bin-win-cuda-13.5-arm64.zip", 5),
+            ("llama-b13368-bin-win-cuda-13.5-x64.zip", 6),
+            ("llama-b13368-bin-win-vulkan-x64.zip", 7),
+        ]);
+        let sizes = |compute| {
+            let build = pick(Engine::LlamaCpp, &all, compute).unwrap();
+            let runtime = runtime_of(&build, &all).map(|asset| asset.size);
+            (build.size, runtime)
+        };
+        assert_eq!(sizes(Some((12, 0))), (6, Some(2)));
+        assert_eq!(sizes(Some((6, 1))), (4, Some(1)));
+        assert_eq!(sizes(None), (7, None));
     }
 
     #[test]

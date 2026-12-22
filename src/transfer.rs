@@ -17,7 +17,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::files;
+use crate::{files, packs};
 
 /// Holds incomplete files, inside the models folder: the same drive, but
 /// not where models are looked for.
@@ -37,9 +37,48 @@ pub struct Wanted {
     /// A newer version, which takes the place of the file that has its name.
     #[serde(default)]
     pub replaces: bool,
+    /// The parts after this one, if the model is in several files. Their names
+    /// follow from this one's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<Part>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Part {
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 impl Wanted {
+    /// Of all its files.
+    pub fn size(&self) -> u64 {
+        self.bytes + self.later.iter().map(|part| part.bytes).sum::<u64>()
+    }
+
+    /// Whether both are the same version of a file.
+    pub fn is_same_version(&self, other: &Self) -> bool {
+        self.sha256 == other.sha256 && self.later == other.later
+    }
+
+    /// Each of its files by itself.
+    fn files(&self) -> Vec<Self> {
+        let first = Self {
+            later: Vec::new(),
+            ..self.clone()
+        };
+        let names = packs::later_parts(&self.file)
+            .into_iter()
+            .zip(packs::later_parts(&self.path));
+        let later = names.zip(&self.later).map(|((file, path), part)| Self {
+            file,
+            path,
+            bytes: part.bytes,
+            sha256: part.sha256.clone(),
+            ..first.clone()
+        });
+        std::iter::once(first.clone()).chain(later).collect()
+    }
+
     /// The same file under a name that no other owner's file has.
     pub fn with_owner(&self) -> Self {
         let owner = self.repo.split('/').next().unwrap_or_default();
@@ -91,6 +130,8 @@ impl std::error::Error for Permanent {}
 #[derive(Default)]
 pub struct Control {
     pub done: AtomicU64,
+    /// Bytes of the files that came before this one in the same job.
+    pub before: AtomicU64,
     pub checking: AtomicBool,
     /// Unpacking and setting up, which cannot be stopped.
     pub setting_up: AtomicBool,
@@ -98,6 +139,13 @@ pub struct Control {
 }
 
 impl Control {
+    /// A file of `bytes` is complete, and the next one begins.
+    pub fn begin_next(&self, bytes: u64) {
+        self.checking.store(false, Relaxed);
+        self.before.fetch_add(bytes, Relaxed);
+        self.done.store(0, Relaxed);
+    }
+
     pub fn begin_setup(&self) {
         self.checking.store(false, Relaxed);
         self.setting_up.store(true, Relaxed);
@@ -158,18 +206,77 @@ impl Limit {
 }
 
 /// Download `wanted` into `dir`, carrying on where an earlier try stopped.
-/// `open` reads it from a byte on.
+/// `open` reads one of its files from a byte on. A model in several gets its
+/// names once all of them are complete.
 pub fn download(
     wanted: &Wanted,
     dir: &Path,
     control: &Control,
-    open: impl Fn(u64) -> Result<Box<dyn Read>>,
+    open: impl Fn(&Wanted, u64) -> Result<Box<dyn Read>>,
     pause: Duration,
 ) -> Result<End> {
-    let target = dir.join(&wanted.file);
-    let is_free = || wanted.replaces || !target.exists();
-    ensure!(is_free(), "{} already exists", target.display());
+    let files = wanted.files();
+    ensure!(
+        files.len() == wanted.later.len() + 1,
+        "{} is not named as a model in parts",
+        wanted.file
+    );
+    let check_names = || {
+        let mut targets = files.iter().map(|file| dir.join(&file.file));
+        match targets.find(|target| !wanted.replaces && target.exists()) {
+            Some(target) => bail!("{} already exists", target.display()),
+            None => Ok(()),
+        }
+    };
+    check_names()?;
     files::write_atomic(&wanted.note(dir), &serde_json::to_string(wanted)?)?;
+    let mut before = control.before.load(Relaxed);
+    for file in &files {
+        control.before.store(before, Relaxed);
+        if load(file, dir, control, &open, pause)? == End::Stopped {
+            return Ok(End::Stopped);
+        }
+        before += file.bytes;
+    }
+
+    control.checking.store(true, Relaxed);
+    for file in &files {
+        let part = file.part(dir);
+        let Some(sum) = sha256(&part, control)? else {
+            return Ok(End::Stopped);
+        };
+        if part.metadata()?.len() != file.bytes || !sum.eq_ignore_ascii_case(&file.sha256) {
+            remove(&part)?;
+            if files.len() == 1 {
+                discard(wanted, dir)?;
+            }
+            bail!("The file arrived damaged and was deleted. Download it again");
+        }
+    }
+    check_names()?;
+    for file in &files {
+        let target = dir.join(&file.file);
+        fs::rename(file.part(dir), &target).with_context(|| {
+            let hint = if wanted.replaces {
+                ". Stop the server if it uses this model, then try again"
+            } else {
+                ""
+            };
+            format!("{} could not be written{hint}", target.display())
+        })?;
+    }
+    discard(wanted, dir)?;
+    Ok(End::Finished)
+}
+
+/// Bring in all of `wanted`, one file, under the name it has until then.
+fn load(
+    wanted: &Wanted,
+    dir: &Path,
+    control: &Control,
+    open: &impl Fn(&Wanted, u64) -> Result<Box<dyn Read>>,
+    pause: Duration,
+) -> Result<End> {
     let part = wanted.part(dir);
     let mut out = OpenOptions::new()
         .create(true)
@@ -185,7 +292,7 @@ pub fn download(
             return Ok(End::Stopped);
         }
         let before = have;
-        let read = open(have).and_then(|source| {
+        let read = open(wanted, have).and_then(|source| {
             // Never more than the file has, whatever the server sends.
             let source = source.take(wanted.bytes - have);
             append(source, &mut out, &mut have, control, &LIMIT)
@@ -198,26 +305,6 @@ pub fn download(
         thread::sleep(pause * 2u32.pow(failed));
     }
     out.sync_all()?;
-    drop(out);
-
-    control.checking.store(true, Relaxed);
-    let Some(sum) = sha256(&part, control)? else {
-        return Ok(End::Stopped);
-    };
-    if have != wanted.bytes || !sum.eq_ignore_ascii_case(&wanted.sha256) {
-        discard(wanted, dir)?;
-        bail!("The file arrived damaged and was deleted. Download it again");
-    }
-    ensure!(is_free(), "{} already exists", target.display());
-    fs::rename(&part, &target).with_context(|| {
-        let hint = if wanted.replaces {
-            ". Stop the server if it uses this model, then try again"
-        } else {
-            ""
-        };
-        format!("{} could not be written{hint}", target.display())
-    })?;
-    discard(wanted, dir)?;
     Ok(End::Finished)
 }
 
@@ -267,9 +354,10 @@ fn sha256(path: &Path, control: &Control) -> Result<Option<String>> {
 
 /// Delete what an unfinished download has left in `dir`.
 pub fn discard(wanted: &Wanted, dir: &Path) -> Result<()> {
-    for path in [wanted.part(dir), wanted.note(dir)] {
-        remove(&path)?;
+    for file in wanted.files() {
+        remove(&file.part(dir))?;
     }
+    remove(&wanted.note(dir))?;
     // Fails while other downloads are in it.
     let _ = fs::remove_dir(dir.join(UNFINISHED));
     Ok(())
@@ -304,9 +392,17 @@ pub fn unfinished(dir: &Path) -> Vec<(Wanted, u64)> {
                     .ok()
                     .and_then(|text| serde_json::from_str::<Wanted>(&text).ok())
                     // It names the files to write, so it must be one of ours.
-                    .filter(|wanted| wanted.note(dir) == path);
+                    .filter(|wanted| wanted.note(dir) == path)
+                    .filter(|wanted| {
+                        let mut sums = wanted.later.iter().flat_map(|part| part.sha256.bytes());
+                        sums.all(|byte| byte.is_ascii_hexdigit())
+                    });
                 if let Some(wanted) = wanted {
-                    let have = fs::metadata(wanted.part(dir)).map_or(0, |meta| meta.len());
+                    let parts = wanted.files().into_iter().map(|file| file.part(dir));
+                    let have = parts
+                        .filter_map(|part| fs::metadata(part).ok())
+                        .map(|meta| meta.len())
+                        .sum();
                     found.push((wanted, have));
                 }
             }
@@ -316,18 +412,54 @@ pub fn unfinished(dir: &Path) -> Vec<(Wanted, u64)> {
     found
 }
 
-/// Move the file `from` into `dir`. On another drive it is copied, and the
-/// original only deleted once the copy is complete.
+/// Move the model `from`, with all its parts, into `dir`. On another drive it
+/// is copied, and the original only deleted once the copy is complete.
 pub fn relocate(from: &Path, dir: &Path, control: &Control) -> Result<End> {
-    let name = from.file_name().context("the path has no file name")?;
-    let target = dir.join(name);
-    ensure!(!target.exists(), "{} already exists", target.display());
-    match fs::rename(from, &target) {
-        Ok(()) => return Ok(End::Finished),
-        Err(err) if err.kind() == ErrorKind::CrossesDevices => {}
-        Err(err) => return Err(err).with_context(|| format!("move {}", from.display())),
+    let mut moves = Vec::new();
+    for from in packs::files_of(from) {
+        let target = dir.join(from.file_name().context("the path has no file name")?);
+        ensure!(!target.exists(), "{} already exists", target.display());
+        moves.push((from, target));
     }
-    copy_over(from, &target, control)
+    ensure!(!moves.is_empty(), "{} was not found", from.display());
+    for (ix, (from, target)) in moves.iter().enumerate() {
+        match fs::rename(from, target) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::CrossesDevices => {
+                return copy_all(&moves, control);
+            }
+            Err(err) => {
+                // A model is not left in two places.
+                for (from, target) in &moves[..ix] {
+                    let _ = fs::rename(target, from);
+                }
+                return Err(err).with_context(|| format!("move {}", from.display()));
+            }
+        }
+    }
+    Ok(End::Finished)
+}
+
+/// Copy the files to their new paths, then delete the originals.
+fn copy_all(moves: &[(PathBuf, PathBuf)], control: &Control) -> Result<End> {
+    let mut before = 0;
+    for (ix, (from, target)) in moves.iter().enumerate() {
+        control.before.store(before, Relaxed);
+        let end = copy_over(from, target, control);
+        if !matches!(end, Ok(End::Finished)) {
+            for (_, target) in &moves[..ix] {
+                remove(target)?;
+            }
+            return end;
+        }
+        before += target.metadata()?.len();
+    }
+    for (from, _) in moves {
+        fs::remove_file(from).with_context(|| {
+            format!("It was copied, but {} could not be deleted", from.display())
+        })?;
+    }
+    Ok(End::Finished)
 }
 
 fn copy_over(from: &Path, target: &Path, control: &Control) -> Result<End> {
@@ -357,11 +489,6 @@ fn copy_over(from: &Path, target: &Path, control: &Control) -> Result<End> {
     // Already renamed when it finished.
     remove(&copy)?;
     let _ = fs::remove_dir(&holding);
-    if matches!(copied, Ok(End::Finished)) {
-        fs::remove_file(from).with_context(|| {
-            format!("It was copied, but {} could not be deleted", from.display())
-        })?;
-    }
     copied
 }
 
@@ -381,6 +508,7 @@ mod tests {
             file: "m.basalt".into(),
             bytes: bytes.len() as u64,
             replaces: false,
+            later: Vec::new(),
             sha256: sum.iter().map(|byte| format!("{byte:02x}")).collect(),
         }
     }
@@ -439,7 +567,7 @@ mod tests {
         control: &Control,
         open: impl Fn(u64) -> Result<Box<dyn Read>>,
     ) -> Result<End> {
-        download(wanted, dir, control, open, Duration::ZERO)
+        download(wanted, dir, control, |_, from| open(from), Duration::ZERO)
     }
 
     #[test]
@@ -526,13 +654,76 @@ mod tests {
         fs::write(&from, TEXT).unwrap();
         let stopped = Control::default();
         stopped.stop.store(true, Relaxed);
-        assert_eq!(copy_over(&from, &target, &stopped).unwrap(), End::Stopped);
+        let moves = [(from.clone(), target.clone())];
+        assert_eq!(copy_all(&moves, &stopped).unwrap(), End::Stopped);
         assert!(from.exists() && !target.exists());
 
-        let end = copy_over(&from, &target, &Control::default());
+        let end = copy_all(&moves, &Control::default());
         assert_eq!(end.unwrap(), End::Finished);
         assert!(!from.exists() && !dir.path().join("new").join(UNFINISHED).exists());
         assert_eq!(fs::read(&target).unwrap(), TEXT);
+    }
+
+    /// The text in three files, and what each is asked for.
+    fn in_parts() -> (Wanted, impl Fn(&Wanted, u64) -> Result<Box<dyn Read>>) {
+        let pieces = [&TEXT[..15], &TEXT[15..30], &TEXT[30..]];
+        let [first, later @ ..] = pieces.map(wanted);
+        let later = later.map(|w| Part {
+            bytes: w.bytes,
+            sha256: w.sha256,
+        });
+        let whole = Wanted {
+            path: "Q8/M-00001-of-00003.gguf".into(),
+            file: "o-M-00001-of-00003.gguf".into(),
+            later: later.into(),
+            ..first
+        };
+        let open = move |file: &Wanted, from: u64| -> Result<Box<dyn Read>> {
+            let ix: usize = file.path["Q8/M-".len()..][..5].parse()?;
+            Ok(Box::new(Flaky(&pieces[ix - 1][from as usize..])))
+        };
+        (whole, open)
+    }
+
+    #[test]
+    fn a_model_in_parts_gets_its_names_when_all_are_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (whole, open) = in_parts();
+        assert_eq!(whole.size(), TEXT.len() as u64);
+        let control = Control::default();
+        let stop_in_second = |file: &Wanted, from: u64| {
+            let is_second = file.path.contains("-00002-");
+            control.stop.store(is_second && from == 0, Relaxed);
+            open(file, from)
+        };
+        let end = download(&whole, dir.path(), &control, stop_in_second, Duration::ZERO);
+        assert_eq!(end.unwrap(), End::Stopped);
+        assert!(!dir.path().join(&whole.file).exists());
+        // One note for all, with what the first two have.
+        let have = unfinished(dir.path());
+        assert_eq!(have.len(), 1);
+        assert!(have[0].0 == whole && have[0].1 >= 15, "{have:?}");
+
+        let control = Control::default();
+        let end = download(&whole, dir.path(), &control, &open, Duration::ZERO);
+        assert_eq!(end.unwrap(), End::Finished);
+        let total = control.before.load(Relaxed) + control.done.load(Relaxed);
+        assert_eq!(total, TEXT.len() as u64);
+        let files = packs::files_of(&dir.path().join(&whole.file));
+        let read: Vec<u8> = files.iter().flat_map(|f| fs::read(f).unwrap()).collect();
+        assert_eq!((files.len(), &read[..]), (3, TEXT));
+        assert!(!dir.path().join(UNFINISHED).exists());
+
+        // They move together, or not at all.
+        let new = dir.path().join("new");
+        fs::create_dir(&new).unwrap();
+        fs::write(new.join("o-M-00003-of-00003.gguf"), "mine").unwrap();
+        assert!(relocate(&files[0], &new, &Control::default()).is_err());
+        assert!(files.iter().all(|file| file.exists()));
+        fs::remove_file(new.join("o-M-00003-of-00003.gguf")).unwrap();
+        relocate(&files[0], &new, &Control::default()).unwrap();
+        assert!(files.iter().all(|file| !file.exists()));
+        assert_eq!(packs::files_of(&new.join(&whole.file)).len(), 3);
     }
 
     #[test]

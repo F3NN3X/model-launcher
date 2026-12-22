@@ -29,6 +29,7 @@ pub struct Config {
     /// The unpacked releases of ninfer and its fork, each with a `models` folder.
     pub ninfer_dir: PathBuf,
     pub ninfer_all_dir: PathBuf,
+    pub llama_dir: PathBuf,
     /// The versions in use of the engines that the app installed. For the others
     /// the user's own copies above are used.
     pub managed: Vec<Managed>,
@@ -36,6 +37,9 @@ pub struct Config {
     /// each engine has its own.
     pub models_folder: Option<PathBuf>,
     pub port: u16,
+    /// The name that every model is served as, so that apps need one entry.
+    #[serde(default = "first_model_id")]
+    pub model_id: String,
     /// Let other devices in the network use the model.
     pub share: bool,
     /// The folder Claude Code was last opened in.
@@ -90,6 +94,21 @@ pub struct Managed {
     pub version: String,
 }
 
+/// The only name there was before it could be changed, which the apps and
+/// scripts of those who have a settings file still use.
+fn first_model_id() -> String {
+    "qwen-local".into()
+}
+
+/// Whether every engine and app takes `text` as a model's name.
+pub fn is_model_id(text: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && text.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-:/".contains(c))
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -97,10 +116,12 @@ impl Default for Config {
             basalt_models_dir: r"C:\basalt-models".into(),
             ninfer_dir: r"C:\ninfer".into(),
             ninfer_all_dir: r"C:\ninfer-all".into(),
+            llama_dir: r"C:\llama.cpp".into(),
             managed: Vec::new(),
             models_folder: None,
             // not the engines' own 8080, which many other servers use too.
             port: 8081,
+            model_id: "local-model".into(),
             share: false,
             claude_folder: None,
             on_demand: false,
@@ -150,6 +171,8 @@ impl Config {
             Engine::Basalt => &self.basalt_dir,
             Engine::Ninfer => &self.ninfer_dir,
             Engine::NinferAll => &self.ninfer_all_dir,
+            Engine::LlamaCpp => &self.llama_dir,
+            Engine::Other => Path::new(""),
         }
     }
 
@@ -179,24 +202,44 @@ impl Config {
             .unwrap_or_else(|| self.models_dir(engine).join(file))
     }
 
-    /// What the preset's model says about itself; only Basalt's do.
+    /// What the preset's model says about itself; ninfer's do not.
     pub fn traits(&self, preset: &Preset) -> Option<Traits> {
-        if preset.engine != Engine::Basalt || preset.model.is_empty() {
+        let is_silent = preset.engine.is_ninfer() || preset.engine == Engine::Other;
+        if is_silent || preset.model.is_empty() {
             return None;
         }
-        family::traits(&self.model_path(preset.engine, &preset.model))
+        let traits = family::traits(&self.model_path(preset.engine, &preset.model))?;
+        Some(match preset.engine {
+            // Its image reader is in a file of its own.
+            Engine::LlamaCpp => {
+                let (engine, model) = (preset.engine, &preset.model);
+                traits
+                    .with_vision(self.companion(engine, model).is_some())
+                    .with_draft(self.draft_model(engine, model).is_some())
+            }
+            _ => traits,
+        })
     }
 
-    /// The most exact n-gram table there is for the model `file`, if its
-    /// engine takes one.
-    pub fn ngram_table(&self, engine: Engine, file: &str) -> Option<PathBuf> {
-        if engine != Engine::NinferAll {
+    /// The file that goes with the model `file`, the most exact if there are
+    /// several: its n-gram table for NInfer-all, its image reader for llama.cpp.
+    pub fn companion(&self, engine: Engine, file: &str) -> Option<PathBuf> {
+        self.helper(engine, file, |helper| !packs::is_draft(helper))
+    }
+
+    /// The file with a small model that guesses ahead for llama.cpp's `file`.
+    pub fn draft_model(&self, engine: Engine, file: &str) -> Option<PathBuf> {
+        self.helper(engine, file, packs::is_draft)
+    }
+
+    fn helper(&self, engine: Engine, file: &str, is: fn(&str) -> bool) -> Option<PathBuf> {
+        if !matches!(engine, Engine::NinferAll | Engine::LlamaCpp) {
             return None;
         }
         self.model_dirs(engine)
             .iter()
             .flat_map(|dir| packs::scan(engine, dir))
-            .filter(|pack| packs::table_fits(&pack.file, file))
+            .filter(|pack| is(&pack.file) && packs::table_fits(&pack.file, file))
             .max_by_key(|pack| pack.bytes)
             .map(|pack| pack.path())
     }
@@ -236,24 +279,55 @@ impl Config {
         self
     }
 
-    /// The port the engine listens on. When it is started on request, the app is
-    /// at the one that the apps use, and the one after that is for other devices.
-    pub fn engine_port(&self) -> u16 {
-        if self.on_demand {
-            self.port.checked_add(2).unwrap_or(self.port - 2)
-        } else {
-            self.port
+    /// The name that `preset` is served as.
+    pub fn id_of<'a>(&'a self, preset: &'a Preset) -> &'a str {
+        match preset.own_id.trim() {
+            "" => &self.model_id,
+            own => own,
         }
     }
 
-    /// The preset that a request starts: the one that ran last, if it is still
-    /// there.
-    pub fn on_demand_preset(&self) -> &Preset {
-        let last = self
-            .presets
-            .iter()
-            .find(|p| Some(&p.name) == self.last_run.as_ref());
-        last.unwrap_or(self.preset())
+    /// Whether `preset` has the name that one at a time is served as.
+    pub fn is_shared(&self, preset: &Preset) -> bool {
+        self.id_of(preset) == self.model_id
+    }
+
+    /// The preset behind the shared name while none runs: on request the one that
+    /// ran last, and otherwise the one that Start would run.
+    pub fn main_preset(&self) -> &Preset {
+        let shared = |preset: &&Preset| self.is_shared(preset);
+        let named = |preset: &&Preset| Some(&preset.name) == self.last_run.as_ref();
+        let last = self.presets.iter().filter(shared).find(named);
+        let selected = Some(self.preset()).filter(shared);
+        let known = match self.on_demand {
+            true => last.or(selected),
+            false => selected.or(last),
+        };
+        known
+            .or_else(|| self.presets.iter().find(shared))
+            .unwrap_or(self.preset())
+    }
+
+    /// The presets that are served beside it, the first of each name.
+    pub fn beside(&self) -> Vec<&Preset> {
+        let mut found: Vec<&Preset> = Vec::new();
+        for preset in self.presets.iter().filter(|preset| !self.is_shared(preset)) {
+            let id = self.id_of(preset);
+            if is_model_id(id) && found.iter().all(|other| self.id_of(other) != id) {
+                found.push(preset);
+            }
+        }
+        found
+    }
+
+    /// The preset that is served as `id`.
+    pub fn preset_for(&self, id: &str) -> Option<&Preset> {
+        let main = self.main_preset();
+        if id == self.id_of(main) {
+            return Some(main);
+        }
+        let mut beside = self.beside().into_iter();
+        beside.find(|preset| self.id_of(preset) == id)
     }
 
     /// The selected preset. There is always one; see [`normalised`](Self::normalised).
@@ -431,6 +505,8 @@ mod tests {
         let config = ConfigFile::open(path.clone()).1;
         assert_eq!(config.preset().name, "Only");
         assert_eq!(config.port, 8081);
+        // As it was called when this file was written.
+        assert_eq!(config.model_id, "qwen-local");
 
         fs::write(&path, "presets = []").unwrap();
         assert_eq!(ConfigFile::open(path).1.presets.len(), 1);
@@ -446,6 +522,54 @@ mod tests {
         assert_eq!(config.engine_dir(Engine::Basalt), Path::new(r"E:\basalt"));
         assert_eq!(config.models_dir(Engine::Basalt), Path::new(r"E:\packs"));
         assert_eq!(config.preset().engine, Engine::Basalt);
+    }
+
+    #[test]
+    fn a_model_id_has_nothing_that_an_engine_splits_or_an_app_refuses() {
+        assert!(is_model_id("qwen-local") && is_model_id("org/Model-1.5:q4"));
+        for bad in ["", "a b", "a,b", "-a", "a\"b", &"a".repeat(65)] {
+            assert!(!is_model_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn one_preset_has_the_shared_name_and_others_their_own() {
+        let named = |name: &str, own_id: &str| Preset {
+            name: name.into(),
+            own_id: own_id.into(),
+            ..Preset::default()
+        };
+        let config = Config {
+            presets: vec![
+                named("own", "small"),
+                named("a", ""),
+                named("b", " "),
+                named("twice", "small"),
+                named("bad", "a b"),
+            ],
+            last_run: Some("b".into()),
+            ..Config::default()
+        };
+        let names = |config: &Config| {
+            let beside = config.beside().into_iter().map(|p| p.name.clone());
+            (
+                config.main_preset().name.clone(),
+                beside.collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(names(&config), ("b".into(), vec!["own".into()]));
+        let selected = config.clone().with_selected(1);
+        assert_eq!(names(&selected).0, "a");
+        // On request the one that ran last goes on.
+        let on_demand = Config {
+            on_demand: true,
+            ..selected
+        };
+        assert_eq!(names(&on_demand).0, "b");
+        let found = |id: &str| config.preset_for(id).map(|p| p.name.as_str());
+        assert_eq!(found("small"), Some("own"));
+        assert_eq!(found("local-model"), Some("b"));
+        assert_eq!((found("bad"), found("a b")), (None, None));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! The window: presets in the sidebar, the chosen page, and the server bar.
 
+use std::collections::HashSet;
+
 use gpui_kit::component::{
     TitleBar, WindowExt as _, h_flex, notification::Notification, scroll::ScrollableElement as _,
     v_flex,
@@ -15,15 +17,14 @@ use crate::{
     engine::Engine,
     fit,
     jobs::Jobs,
-    launch::{self, Launch},
     monitor::{LowRamAlarm, Monitor},
     packs::{self, Pack},
     preset::Preset,
-    server::{Server, Status},
     startup, transfer, ui,
     usage::Usage,
 };
 
+mod advice_rows;
 mod app_update;
 mod apps_page;
 mod background;
@@ -38,7 +39,9 @@ mod models_page;
 mod on_demand;
 mod preset_files;
 mod preset_page;
+mod remote_servers;
 mod server_bar;
+mod servers;
 mod settings_page;
 mod sharing;
 mod sidebar;
@@ -53,6 +56,8 @@ use form::Fields;
 use hub_page::Hub;
 use model_updates::ModelUpdates;
 use on_demand::OnDemand;
+use remote_servers::RemoteServers;
+use servers::Servers;
 use sharing::Sharing;
 use speed::Test;
 use token::Token;
@@ -86,9 +91,11 @@ pub struct Launcher {
     model_updates: ModelUpdates,
     app_update: AppUpdate,
     engines: Engines,
-    server: Entity<Server>,
-    /// The status before the last change, to tell the user about a new one.
-    seen_status: Status,
+    servers: Servers,
+    remote_servers: RemoteServers,
+    /// Parts of pages that are folded out.
+    open_parts: HashSet<&'static str>,
+    settings_tab: settings_page::Tab,
     sharing: Sharing,
     on_demand: OnDemand,
     usage: Usage,
@@ -105,7 +112,7 @@ pub struct Launcher {
     low_ram: LowRamAlarm,
     starts_with_windows: bool,
     /// In the order of [`App::ALL`](apps::App::ALL).
-    app_states: [apps::State; 4],
+    app_states: [apps::State; 6],
     page: Page,
     fields: Fields,
     _subscriptions: Vec<Subscription>,
@@ -117,14 +124,13 @@ impl Launcher {
         let (tables, packs) = scan(&config);
         let jobs = cx.new(|_| Jobs::new(&config));
         let (hub, hub_subs) = Hub::new(window, cx);
-        let server = cx.new(|_| Server::new());
+        let servers = Servers::new(cx);
         let monitor = cx.new(Monitor::new);
         let (fields, mut subs) = Fields::new(&config, &packs, window, cx);
         subs.extend(hub_subs);
         subs.extend([
             cx.observe(&jobs, |_, _, cx| cx.notify()),
             cx.subscribe_in(&jobs, window, Self::on_job_finished),
-            cx.observe_in(&server, window, Self::on_server_change),
             cx.observe_in(&monitor, window, Self::on_memory_change),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
             // A download may have finished while the window was in the back.
@@ -135,6 +141,10 @@ impl Launcher {
                 }
             }),
         ]);
+
+        for server in servers.all() {
+            subs.push(cx.observe_in(server, window, Self::on_server_change));
+        }
 
         let mut view = Self {
             file,
@@ -148,8 +158,10 @@ impl Launcher {
             model_updates: ModelUpdates::load(),
             app_update: AppUpdate::default(),
             engines: Engines::default(),
-            server,
-            seen_status: Status::Stopped,
+            servers,
+            remote_servers: RemoteServers::default(),
+            open_parts: HashSet::new(),
+            settings_tab: Default::default(),
             sharing: Sharing::default(),
             on_demand: OnDemand::new(window, cx),
             usage: Usage::load(),
@@ -161,7 +173,7 @@ impl Launcher {
             monitor,
             low_ram: LowRamAlarm::default(),
             starts_with_windows: startup::enabled(),
-            app_states: [const { apps::State::NotFound }; 4],
+            app_states: [const { apps::State::NotFound }; 6],
             page: Page::Preset,
             fields,
             _subscriptions: subs,
@@ -194,7 +206,11 @@ impl Launcher {
             .err()
             .map(|err| format!("{err:#}").into());
         let now = &self.config;
-        if (before.on_demand, before.port) != (now.on_demand, now.port) {
+        let ids = |c: &Config| -> Vec<String> {
+            let presets = std::iter::once(c.main_preset()).chain(c.beside());
+            presets.map(|preset| c.id_of(preset).into()).collect()
+        };
+        if (before.on_demand, before.port, ids(&before)) != (now.on_demand, now.port, ids(now)) {
             self.sync_on_demand(cx);
         }
         let downloads = |c: &Config| (c.downloads_at_once, c.download_limit);
@@ -222,7 +238,10 @@ impl Launcher {
                 self.search_hub(cx);
                 self.read_sizes(cx);
             }
-            Page::Engines => self.check_engines(cx),
+            Page::Engines => {
+                self.check_engines(cx);
+                self.look_for_servers(cx);
+            }
             Page::Apps => self.check_apps(cx),
             Page::Settings => {
                 self.starts_with_windows = startup::enabled();
@@ -253,6 +272,7 @@ impl Launcher {
         let preset = self.config.preset().clone();
         let copy = Preset {
             name: format!("{} copy", preset.name),
+            own_id: String::new(),
             ..preset
         };
         self.replace_presets(self.config.clone().with_added(copy), window, cx);
@@ -282,53 +302,12 @@ impl Launcher {
         cx.notify();
     }
 
-    /// Start the selected preset, replacing the running server if there is one.
-    /// Whether nothing kept it from that.
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.start_preset(&self.config.preset().clone(), window, cx)
-    }
-
-    fn start_preset(
-        &mut self,
-        preset: &Preset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let running = self.server.read(cx).launch().map(|running| running.port);
-        let own_ports: Vec<u16> = running.into_iter().chain(self.on_demand.port()).collect();
-        let launch = Launch::new(&self.config, preset);
-        match (launch::problem(&self.config, preset, &own_ports), running) {
-            // The running server is fine, so its status stays as it is.
-            (Some(why), Some(_)) => {
-                window.push_notification(Notification::error(why), cx);
-                false
-            }
-            (Some(why), None) => {
-                self.server.update(cx, |server, cx| server.refuse(why, cx));
-                false
-            }
-            (None, running) => {
-                self.update_apps(launch.model, window, cx);
-                self.on_demand.held = false;
-                let config = Config {
-                    last_run: Some(preset.name.clone()),
-                    ..self.config.clone()
-                };
-                self.set_config(config, cx);
-                self.server.update(cx, |server, cx| match running {
-                    Some(_) => server.restart(launch, cx),
-                    None => server.start(launch, cx),
-                });
-                self.check_apps(cx);
-                true
-            }
-        }
-    }
-
-    /// The video memory free now, unless a server of this app holds some of it.
-    fn free_vram(&self, cx: &gpui_kit::App) -> Option<u64> {
+    /// The video memory free now for `preset`, unless the server that it would
+    /// replace holds some of it.
+    fn free_vram(&self, preset: &Preset, cx: &gpui_kit::App) -> Option<u64> {
         let (used, total) = self.monitor.read(cx).memory().vram?;
-        let is_ours = self.server.read(cx).launch().is_some();
+        let own = self.server_of(preset);
+        let is_ours = own.is_some_and(|server| server.read(cx).launch().is_some());
         (!is_ours).then_some(((total - used) * f64::from(1 << 30)) as u64)
     }
 
@@ -337,7 +316,16 @@ impl Launcher {
     fn shortage(&self, preset: &Preset, cx: &gpui_kit::App) -> Option<(String, Option<Preset>)> {
         let pc = self.pc(cx)??;
         let bytes = self.pack_of(preset)?.bytes;
-        let why = fit::shortage(preset, bytes, pc, self.free_vram(cx))?;
+        let free = self.free_vram(preset, cx);
+        let Some(why) = fit::shortage(preset, bytes, pc, free) else {
+            let id = self.config.id_of(preset);
+            let mut others = self.servers.running(cx).into_iter();
+            others.find(|(_, other)| other.model.id != id && other.remote.is_none())?;
+            let whole = self.config.traits(preset)?.whole(preset);
+            let is_crowded = fit::is_crowded(whole, pc, free?);
+            let why = "The other models that run leave too little video memory. Part of it would run from RAM, which is much slower";
+            return is_crowded.then(|| (why.to_string(), None));
+        };
         let fitted = fit::fitted(preset, bytes, pc);
         Some((why, (fitted != *preset).then_some(fitted)))
     }

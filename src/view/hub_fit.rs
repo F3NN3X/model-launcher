@@ -90,6 +90,11 @@ impl Sizes {
         (listed.at == repo.last_modified).then_some(&listed.files)
     }
 
+    /// The files of the repository `id`, as they were when last asked for.
+    pub fn of_repo(&self, engine: Engine, id: &str) -> Option<&Vec<Wanted>> {
+        Some(&self.known.get(&key(engine, id))?.files)
+    }
+
     pub fn insert(&mut self, engine: Engine, repo: &Repo, files: Vec<Wanted>) {
         let at = repo.last_modified.clone();
         self.known
@@ -141,7 +146,7 @@ impl Launcher {
 
     fn verdict_on(&self, pc: Option<Pc>, file: &Wanted) -> Option<(Fit, String)> {
         let engine = self.hub.engine;
-        let verdict = fit::judge(engine, &file.repo, &file.path, file.bytes, pc)?;
+        let verdict = fit::judge(engine, &file.repo, &file.path, file.size(), pc)?;
         // Whatever its size, a file in another format does not start.
         match self.hub.sizes.formats.get(&file.sha256) {
             Some(version) if !launch::loads_version(engine, *version) => {

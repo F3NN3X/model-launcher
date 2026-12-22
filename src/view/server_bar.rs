@@ -2,7 +2,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, Icon, StyledExt as _,
+    Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
     h_flex,
@@ -10,7 +10,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div,
+    AnyElement, Context, Div, IntoElement, ParentElement as _, Styled as _, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -19,7 +19,7 @@ use crate::{launch::Launch, server::Status, ui};
 
 impl Launcher {
     pub(super) fn server_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let server = self.server.read(cx);
+        let server = self.shown_server().read(cx);
         let status = server.status().clone();
         let running = server.launch().cloned();
         let selected = Launch::new(&self.config, self.config.preset());
@@ -29,11 +29,12 @@ impl Launcher {
         let (dot, detail) = match &status {
             Status::Stopped => (
                 ui::dot(ui::color::text_muted(), false),
-                match self.on_demand.waits() {
-                    true => format!(
-                        "Starts “{}” when an app asks for the model",
-                        self.config.on_demand_preset().name
-                    ),
+                match self.config.on_demand && self.on_demand.waits_for(&selected.model.id) {
+                    true => {
+                        let id = &selected.model.id;
+                        let starts = self.config.preset_for(id).unwrap_or(self.config.preset());
+                        format!("Starts “{}” when an app asks for {id}", starts.name)
+                    }
                     false => format!("Start runs “{}”", selected.preset),
                 },
             ),
@@ -42,6 +43,13 @@ impl Launcher {
                 percent.map_or("Loading the model".into(), |p| {
                     format!("Loading the model, {p:.0}%")
                 }),
+            ),
+            Status::Ready if self.on_demand.problem().is_some() => (
+                ui::dot(ui::color::negative(), true),
+                self.on_demand
+                    .problem()
+                    .map(|why| why.to_string())
+                    .unwrap_or_default(),
             ),
             Status::Ready => (
                 ui::dot(ui::color::positive(), true),
@@ -121,7 +129,56 @@ impl Launcher {
                     .child(state)
                     .child(self.server_actions(&status, running.as_ref(), &selected, cx)),
             )
+            .children(self.others_running(cx))
             .child(self.meters(speed, cx))
+    }
+
+    /// The servers that run beside the one shown, each with a way to stop it.
+    fn others_running(&self, cx: &Context<Self>) -> Option<Div> {
+        let shown = self.shown_server().entity_id();
+        let mut running = self.servers.running(cx);
+        running.retain(|(server, _)| server.entity_id() != shown);
+        if running.is_empty() {
+            return None;
+        }
+        let others = running
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (server, launch))| {
+                let name = launch.preset.clone();
+                let color = match server.read(cx).status() {
+                    Status::Ready | Status::Asleep => ui::color::positive(),
+                    _ => ui::color::accent(),
+                };
+                h_flex()
+                    .gap(px(6.))
+                    .child(ui::dot(color, true))
+                    .child(name.clone())
+                    .child(
+                        Button::new(("stop-other", ix))
+                            .icon(Icon::new(IconName::Square).size(px(10.)))
+                            .ghost()
+                            .xsmall()
+                            .tooltip(format!("Stop {name}"))
+                            .accessibility_label(format!("Stop {name}"))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.stop_by_hand(&server, cx)),
+                            ),
+                    )
+            });
+        let row = ui::text(h_flex(), ui::CAPTION)
+            .flex_wrap()
+            .gap_x(px(16.))
+            .px(px(32.))
+            .pb(px(4.))
+            .text_color(ui::color::text_secondary())
+            .child(
+                div()
+                    .text_color(ui::color::text_muted())
+                    .child("Also running"),
+            )
+            .children(others);
+        Some(row)
     }
 
     /// Live figures: speed, video memory and RAM.
@@ -160,7 +217,8 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let actions = h_flex().flex_none().gap(px(8.));
-        let has_log = matches!(status, Status::Failed(_)) && !self.server.read(cx).log().is_empty();
+        let has_log =
+            matches!(status, Status::Failed(_)) && !self.shown_server().read(cx).log().is_empty();
         let Some(running) = running else {
             return actions
                 .when(has_log && self.page != Page::Log, |el| {
@@ -183,16 +241,20 @@ impl Launcher {
                 .into_any_element();
         };
         let stopping = *status == Status::Stopping;
-        let url = running.public_url();
+        // The engine's own, as several can run behind the address for apps.
+        let url = running.url();
         actions
-            .when(matches!(status, Status::Ready | Status::Asleep), |el| {
-                el.child(
-                    Button::new("open-page")
-                        .label("Open chat page")
-                        .outline()
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                )
-            })
+            .when(
+                matches!(status, Status::Ready | Status::Asleep) && running.remote.is_none(),
+                |el| {
+                    el.child(
+                        Button::new("open-page")
+                            .label("Open chat page")
+                            .outline()
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    )
+                },
+            )
             .when(!stopping && !running.same_server(selected), |el| {
                 el.child(
                     Button::new("restart")
@@ -213,7 +275,10 @@ impl Launcher {
                     .icon(Icon::new(IconName::Square).size(px(14.)))
                     .outline()
                     .disabled(stopping)
-                    .on_click(cx.listener(|this, _, _, cx| this.stop_by_hand(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let server = this.shown_server().clone();
+                        this.stop_by_hand(&server, cx)
+                    })),
             )
             .into_any_element()
     }

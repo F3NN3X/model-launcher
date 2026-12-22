@@ -11,26 +11,38 @@ pub enum Engine {
     Ninfer,
     /// The NInfer-all fork, which also runs Qwen4.
     NinferAll,
+    /// llama.cpp's server, for `.gguf` models.
+    LlamaCpp,
+    /// A server that this app does not run; see `remote`.
+    Other,
 }
 
 impl Engine {
-    pub const ALL: [Self; 3] = [Self::Basalt, Self::Ninfer, Self::NinferAll];
+    /// Those that the app can install and start.
+    pub const ALL: [Self; 4] = [Self::Basalt, Self::Ninfer, Self::NinferAll, Self::LlamaCpp];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Basalt => "Basalt",
             Self::Ninfer => "ninfer",
             Self::NinferAll => "NInfer-all",
+            Self::LlamaCpp => "llama.cpp",
+            Self::Other => "Other server",
         }
     }
 
     pub fn is_ninfer(self) -> bool {
-        self != Self::Basalt
+        matches!(self, Self::Ninfer | Self::NinferAll)
     }
 
     /// The extension of its model files.
     pub fn extension(self) -> &'static str {
-        if self.is_ninfer() { "ninfer" } else { "basalt" }
+        match self {
+            Self::Basalt => "basalt",
+            Self::Ninfer | Self::NinferAll => "ninfer",
+            Self::LlamaCpp => "gguf",
+            Self::Other => "",
+        }
     }
 
     /// Its subfolder in the one folder for all models.
@@ -39,6 +51,8 @@ impl Engine {
             Self::Basalt => "basalt",
             Self::Ninfer => "ninfer",
             Self::NinferAll => "ninfer-all",
+            Self::LlamaCpp => "llama.cpp",
+            Self::Other => "other",
         }
     }
 

@@ -46,7 +46,7 @@ impl Launcher {
                 );
             }));
         let header = ui::page_header(
-            "Usage",
+            "Activity",
             "Only numbers are kept, on this computer; not what was asked or answered",
             clear,
         );
@@ -64,6 +64,7 @@ impl Launcher {
         let page = v_flex()
             .gap(px(24.))
             .child(header)
+            .child(self.activity_tabs(cx))
             .child(h_flex().gap(px(8.)).children(periods));
         if all.requests == 0 {
             let note = "Nothing in this time. Requests to a server that this app runs are counted.";
@@ -130,7 +131,7 @@ impl Launcher {
             packs::name(&preset.model),
             preset.summary()
         ));
-        let server = self.server.read(cx);
+        let server = self.shown_server().read(cx);
         lines.push(format!("Server: {:?}", server.status()));
         lines.push(format!("\nLog, last {LOG_LINES} lines:"));
         let log = server.log();

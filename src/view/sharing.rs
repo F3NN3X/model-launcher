@@ -40,11 +40,8 @@ impl Launcher {
             self.sharing = Sharing::Off;
             return;
         }
-        let running = self
-            .server
-            .read(cx)
-            .launch()
-            .map(|launch| launch.public_port);
+        let running = self.servers.running(cx);
+        let running = running.first().map(|(_, launch)| launch.public_port);
         let to = running.unwrap_or(self.config.port);
         let Some(key) = secrets::read(Secret::Sharing) else {
             self.sharing = Sharing::Failed("There is no key. Make a new one".into());

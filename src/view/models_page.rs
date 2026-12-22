@@ -44,8 +44,14 @@ impl Launcher {
                 .small()
                 .on_click(cx.listener(|this, _, _, cx| this.show(Page::Hub, cx))),
         );
+        // Only those that are in use, to not fill the page with empty folders.
+        let is_used = |engine: &Engine| {
+            let mut files = self.packs.iter().chain(&self.tables);
+            files.any(|pack| pack.engine == *engine) || self.has_engine(*engine)
+        };
         let engines: Vec<_> = Engine::ALL
             .into_iter()
+            .filter(is_used)
             .map(|engine| self.engine_section(engine, cx))
             .collect();
         v_flex()
@@ -63,7 +69,7 @@ impl Launcher {
         let input = &self.fields.models_folder;
         let about = match &self.config.models_folder {
             Some(_) => "With a subfolder for each engine. Leave it empty to not use one",
-            None => "Holds a subfolder for each engine: basalt, ninfer and ninfer-all",
+            None => "Holds a subfolder for each engine: basalt, ninfer, ninfer-all and llama.cpp",
         };
         let folder = ui::row(
             "One folder for all models",
@@ -180,7 +186,7 @@ impl Launcher {
 
     /// The models that were just downloaded and have no preset yet.
     fn fresh_rows(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        let runs = self.server.read(cx).launch().is_some();
+        let runs = self.main_server().read(cx).launch().is_some();
         let packs = self.packs.iter().enumerate();
         packs
             .filter(|(_, pack)| self.fresh.contains(&(pack.engine, pack.file.clone())))
@@ -254,7 +260,14 @@ impl Launcher {
         let name = packs::name(&pack.file).to_string();
         let mut about = vec![gib(pack.bytes)];
         if pack.is_table() {
-            about.push("n-gram table, used by the models it fits".into());
+            let what = if packs::is_projector(&pack.file) {
+                "image reader"
+            } else if packs::is_draft(&pack.file) {
+                "draft model"
+            } else {
+                "n-gram table"
+            };
+            about.push(format!("{what}, used by the models it fits"));
         } else {
             about.push(match self.presets_of(pack).count() {
                 0 => "no presets".into(),
@@ -354,12 +367,12 @@ impl Launcher {
     /// Say so if the running server has the file open.
     fn is_in_use(&self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let in_use = self
-            .server
-            .read(cx)
-            .launch()
-            .is_some_and(|launch| launch.args.iter().any(|arg| Path::new(arg) == path));
+            .servers
+            .running(cx)
+            .iter()
+            .any(|(_, launch)| launch.args.iter().any(|arg| Path::new(arg) == path));
         if in_use {
-            let note = "The running server uses this file. Stop the server first.";
+            let note = "A running server uses this file. Stop it first.";
             window.push_notification(Notification::error(note), cx);
         }
         in_use
@@ -463,7 +476,8 @@ impl Launcher {
             return;
         }
         let presets = self.presets_left_without(pack);
-        match fs::remove_file(&path) {
+        // The first part goes first: while it is in use, none is deleted.
+        match packs::files_of(&path).iter().try_for_each(fs::remove_file) {
             Ok(()) => self.delete_presets(&presets, window, cx),
             Err(err) => {
                 let note = format!("{} was not deleted: {err}", path.display());
@@ -504,9 +518,12 @@ impl Launcher {
     }
 
     pub(super) fn has_model(&self, preset: &Preset) -> bool {
-        self.packs
-            .iter()
-            .any(|p| p.engine == preset.engine && p.file == preset.model)
+        // Only the other server knows.
+        preset.engine == Engine::Other
+            || self
+                .packs
+                .iter()
+                .any(|p| p.engine == preset.engine && p.file == preset.model)
     }
 
     /// The presets whose model is gone. Not those of an engine with a folder

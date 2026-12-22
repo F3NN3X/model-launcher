@@ -13,79 +13,25 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, IntoElement, ParentElement as _, PathPromptOptions, SharedString,
-    Styled as _, Window, div, px,
+    AnyElement, Context, Div, Entity, IntoElement, ParentElement as _, PathPromptOptions,
+    SharedString, Styled as _, Window, div, px,
 };
 
 use super::{Launcher, form::Options};
 use crate::{config::Config, engine::Engine, packs::Pack, startup, ui};
 
+/// The settings by what they are about.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Tab {
+    #[default]
+    General,
+    Server,
+    Downloads,
+}
+
 impl Launcher {
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let f = &self.fields;
-        let folder = |id: &'static str, label: &'static str, input: &Entity<InputState>| {
-            let state = input.clone();
-            h_flex()
-                .gap(px(8.))
-                .child(div().w(px(280.)).child(Input::new(input).aria_label(label)))
-                .child(
-                    Button::new(id)
-                        .label("Browse…")
-                        .accessibility_label(format!("Browse for the {label}"))
-                        .outline()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.browse(state.clone(), window, cx)
-                        })),
-                )
-        };
-        let found = |engine: Engine| -> SharedString {
-            match self.models_in_own_folder(engine) {
-                0 => format!("No .{} files found here", engine.extension()).into(),
-                1 => "1 model found".into(),
-                n => format!("{n} models found").into(),
-            }
-        };
-        let one_folder = self.config.models_folder.is_some();
-        let release = |engine: Engine| -> SharedString {
-            if one_folder {
-                return "The unpacked release".into();
-            }
-            match self.models_in_own_folder(engine) {
-                0 => "No models found in its models folder".into(),
-                1 => "1 model found in its models folder".into(),
-                n => format!("{n} models found in its models folder").into(),
-            }
-        };
-        let engines = [
-            Some(ui::row(
-                "Basalt",
-                Some("The unpacked release".into()),
-                folder("browse-basalt", "Basalt folder", &f.basalt_dir),
-            )),
-            // Not used with one folder for all models.
-            (!one_folder).then(|| {
-                ui::row(
-                    "Basalt models",
-                    Some(found(Engine::Basalt)),
-                    folder(
-                        "browse-models",
-                        "Basalt models folder",
-                        &f.basalt_models_dir,
-                    ),
-                )
-            }),
-            Some(ui::row(
-                "ninfer",
-                Some(release(Engine::Ninfer)),
-                folder("browse-ninfer", "ninfer folder", &f.ninfer_dir),
-            )),
-            Some(ui::row(
-                "NInfer-all",
-                Some(release(Engine::NinferAll)),
-                folder("browse-ninfer-all", "NInfer-all folder", &f.ninfer_all_dir),
-            )),
-        ];
-        let engines = ui::card(engines.into_iter().flatten());
         let port = ui::row(
             "Port",
             Some("Apps kept up to date follow it at the next start".into()),
@@ -166,20 +112,109 @@ impl Launcher {
                 self.report_button("report-from-settings", cx),
             ),
         ]);
-        v_flex()
+        let tabs = [
+            (Tab::General, "tab-general", "General"),
+            (Tab::Server, "tab-server", "Server"),
+            (Tab::Downloads, "tab-downloads", "Downloads"),
+        ];
+        let tabs = tabs.map(|(tab, id, label)| {
+            ui::tab(id, label, tab == self.settings_tab).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.settings_tab = tab;
+                    cx.notify();
+                },
+            ))
+        });
+        let page = v_flex()
             .gap(px(24.))
             .child(ui::page_header(
                 "Settings",
-                "Folders and the port are used at the next start",
+                "Changes are saved as you make them",
                 div(),
             ))
-            .child(ui::section("Engines", None, engines))
-            .child(ui::section("Server", None, server))
-            .child(ui::section("Downloads", None, downloads))
-            .child(ui::section("Hugging Face", None, self.token_card(cx)))
-            .child(ui::section("Presets", None, self.preset_files_card(cx)))
-            .child(ui::section("App", None, app))
-            .into_any_element()
+            .child(h_flex().gap(px(4.)).children(tabs));
+        match self.settings_tab {
+            Tab::General => page.child(app).child(self.preset_files_card(cx)),
+            Tab::Server => page.child(server),
+            Tab::Downloads => {
+                page.child(downloads)
+                    .child(ui::section("Hugging Face", None, self.token_card(cx)))
+            }
+        }
+        .into_any_element()
+    }
+
+    /// The folders of engines that the user has unpacked.
+    pub(super) fn own_engines_card(&self, cx: &mut Context<Self>) -> Div {
+        let f = &self.fields;
+        let folder = |id: &'static str, label: &'static str, input: &Entity<InputState>| {
+            let state = input.clone();
+            h_flex()
+                .gap(px(8.))
+                .child(div().w(px(280.)).child(Input::new(input).aria_label(label)))
+                .child(
+                    Button::new(id)
+                        .label("Browse…")
+                        .accessibility_label(format!("Browse for the {label}"))
+                        .outline()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.browse(state.clone(), window, cx)
+                        })),
+                )
+        };
+        let found = |engine: Engine| -> SharedString {
+            match self.models_in_own_folder(engine) {
+                0 => format!("No .{} files found here", engine.extension()).into(),
+                1 => "1 model found".into(),
+                n => format!("{n} models found").into(),
+            }
+        };
+        let one_folder = self.config.models_folder.is_some();
+        let release = |engine: Engine| -> SharedString {
+            if one_folder {
+                return "The unpacked release".into();
+            }
+            match self.models_in_own_folder(engine) {
+                0 => "No models found in its models folder".into(),
+                1 => "1 model found in its models folder".into(),
+                n => format!("{n} models found in its models folder").into(),
+            }
+        };
+        let rows = [
+            Some(ui::row(
+                "Basalt",
+                Some("The unpacked release".into()),
+                folder("browse-basalt", "Basalt folder", &f.basalt_dir),
+            )),
+            // Not used with one folder for all models.
+            (!one_folder).then(|| {
+                ui::row(
+                    "Basalt models",
+                    Some(found(Engine::Basalt)),
+                    folder(
+                        "browse-models",
+                        "Basalt models folder",
+                        &f.basalt_models_dir,
+                    ),
+                )
+            }),
+            Some(ui::row(
+                "ninfer",
+                Some(release(Engine::Ninfer)),
+                folder("browse-ninfer", "ninfer folder", &f.ninfer_dir),
+            )),
+            Some(ui::row(
+                "NInfer-all",
+                Some(release(Engine::NinferAll)),
+                folder("browse-ninfer-all", "NInfer-all folder", &f.ninfer_all_dir),
+            )),
+            Some(ui::row(
+                "llama.cpp",
+                Some(release(Engine::LlamaCpp)),
+                folder("browse-llama", "llama.cpp folder", &f.llama_dir),
+            )),
+        ];
+        ui::card(rows.into_iter().flatten())
     }
 
     fn models_in_own_folder(&self, engine: Engine) -> usize {
@@ -207,9 +242,14 @@ impl Launcher {
                     ninfer_dir: path,
                     ..config
                 }
-            } else {
+            } else if input == f.ninfer_all_dir {
                 Config {
                     ninfer_all_dir: path,
+                    ..config
+                }
+            } else {
+                Config {
+                    llama_dir: path,
                     ..config
                 }
             };

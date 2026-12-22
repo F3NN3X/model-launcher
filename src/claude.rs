@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
 
 use crate::{
-    apps::{KEY, LocalModel, MAX_OUTPUT, MODEL_ID},
+    apps::{KEY, LocalModel, MAX_OUTPUT},
     files,
     launch::HOST,
 };
@@ -57,7 +57,7 @@ pub fn open(dir: &Path, model: &LocalModel) -> Result<()> {
     }
     command
         .envs(environment(model))
-        .args(["--model", MODEL_ID, "--settings"])
+        .args(["--model", &model.id, "--settings"])
         .arg(settings)
         .current_dir(dir)
         .creation_flags(CREATE_NEW_CONSOLE)
@@ -74,7 +74,7 @@ fn environment(model: &LocalModel) -> [(&'static str, String); 10] {
             format!("http://{HOST}:{}", model.port),
         ),
         ("ANTHROPIC_AUTH_TOKEN", KEY.into()),
-        ("ANTHROPIC_MODEL", MODEL_ID.into()),
+        ("ANTHROPIC_MODEL", model.id.clone()),
         ("CLAUDE_CODE_SUBAGENT_MODEL", "inherit".into()),
         // It would otherwise take the model for one with 200,000 tokens.
         ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", context.clone()),
@@ -91,7 +91,7 @@ fn overlay(model: &LocalModel) -> Value {
     let off = OTHER_WAYS.map(|name| (name.to_string(), json!("")));
     let on = environment(model).map(|(name, value)| (name.to_string(), json!(value)));
     let env: Map<String, Value> = off.into_iter().chain(on).collect();
-    json!({ "env": env, "availableModels": [MODEL_ID] })
+    json!({ "env": env, "availableModels": [model.id] })
 }
 
 #[cfg(test)]
@@ -101,6 +101,7 @@ mod tests {
     #[test]
     fn the_settings_name_the_server_and_no_other_way() {
         let model = LocalModel {
+            id: "my-model".into(),
             port: 8081,
             context: 160_000,
             vision: false,
@@ -108,6 +109,7 @@ mod tests {
         let env = &overlay(&model)["env"];
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8081");
         assert_eq!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "160000");
+        assert_eq!(env["ANTHROPIC_MODEL"], "my-model");
         assert_eq!(env["ANTHROPIC_API_KEY"], "");
     }
 }

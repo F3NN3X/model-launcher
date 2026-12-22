@@ -110,7 +110,7 @@ impl Launcher {
         // They go into the engine's command as they are, and are not from here.
         let odd: Vec<_> = added
             .iter()
-            .filter(|p| !p.extra_options.trim().is_empty())
+            .filter(|p| !p.extra_options.trim().is_empty() || !p.server.is_empty())
             .map(|p| p.name.as_str())
             .collect();
         let what = match added.len() {
@@ -122,7 +122,7 @@ impl Launcher {
             Notification::success(what)
         } else {
             Notification::warning(format!(
-                "{what}. Look at the extra options of {} before you start it",
+                "{what}. Look at the extra options and the server address of {} before you start it",
                 odd.join(", ")
             ))
         })

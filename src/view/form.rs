@@ -30,12 +30,20 @@ pub(super) struct Fields {
     pub ram_cap: Entity<InputState>,
     pub parallel: Entity<InputState>,
     pub extra_options: Entity<InputState>,
+    /// The name of its own that the preset is served as.
+    pub own_id: Entity<InputState>,
+    /// To connect to a server elsewhere.
+    pub server: Entity<InputState>,
+    pub server_key: Entity<InputState>,
     pub basalt_dir: Entity<InputState>,
     pub basalt_models_dir: Entity<InputState>,
     /// Used on Enter or when left, since half a path is another folder.
     pub models_folder: Entity<InputState>,
     pub ninfer_dir: Entity<InputState>,
     pub ninfer_all_dir: Entity<InputState>,
+    pub llama_dir: Entity<InputState>,
+    /// Used with its button or Enter, as every app has to follow.
+    pub model_id: Entity<InputState>,
     pub port: Entity<InputState>,
     /// Only for typing a new one; a saved token is never shown.
     pub token: Entity<InputState>,
@@ -116,6 +124,14 @@ impl Fields {
                     ..p
                 })
             }),
+            own_id: form.text(|c, s| {
+                c.with_preset(|p| Preset {
+                    own_id: s.trim().into(),
+                    ..p
+                })
+            }),
+            server: form.for_connect("http://192.168.1.5:11434", false),
+            server_key: form.for_connect("Key, if any", true),
             basalt_dir: form.text(|c, s| Config {
                 basalt_dir: s.trim().into(),
                 ..c
@@ -133,6 +149,11 @@ impl Fields {
                 ninfer_all_dir: s.trim().into(),
                 ..c
             }),
+            llama_dir: form.text(|c, s| Config {
+                llama_dir: s.trim().into(),
+                ..c
+            }),
+            model_id: form.model_id(),
             port: form.number(|c, n| {
                 let port = u16::try_from(n).ok().filter(|port| *port > 0)?;
                 Some(Config { port, ..c })
@@ -258,6 +279,41 @@ impl Form<'_, '_> {
         state
     }
 
+    fn for_connect(&mut self, hint: &'static str, masked: bool) -> Entity<InputState> {
+        let window = &mut *self.window;
+        let state = self
+            .cx
+            .new(|cx| InputState::new(window, cx).masked(masked).placeholder(hint));
+        let sub = self.cx.subscribe_in(
+            &state,
+            self.window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.connect(window, cx);
+                }
+            },
+        );
+        self.subs.push(sub);
+        state
+    }
+
+    fn model_id(&mut self) -> Entity<InputState> {
+        let window = &mut *self.window;
+        let state = self.cx.new(|cx| InputState::new(window, cx));
+        let sub = self.cx.subscribe_in(
+            &state,
+            self.window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.ask_new_model_id(window, cx),
+                // For the button beside it.
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
+        self.subs.push(sub);
+        state
+    }
+
     fn models_folder(&mut self) -> Entity<InputState> {
         let window = &mut *self.window;
         let state = self
@@ -350,6 +406,7 @@ impl Launcher {
         }
         set_text(&f.name, &p.name, force, window, cx);
         set_text(&f.extra_options, &p.extra_options, force, window, cx);
+        set_text(&f.own_id, &p.own_id, force, window, cx);
         set_number(&f.ram_cap, p.ram_cap_gib, force, window, cx);
         set_number(&f.parallel, p.parallel, force, window, cx);
         for (field, dir) in [
@@ -357,11 +414,15 @@ impl Launcher {
             (&f.basalt_models_dir, &c.basalt_models_dir),
             (&f.ninfer_dir, &c.ninfer_dir),
             (&f.ninfer_all_dir, &c.ninfer_all_dir),
+            (&f.llama_dir, &c.llama_dir),
         ] {
             set_text(field, &dir.to_string_lossy(), force, window, cx);
         }
         let all = c.models_folder.clone().unwrap_or_default();
         set_text(&f.models_folder, &all.to_string_lossy(), force, window, cx);
+        if force {
+            set_text(&f.model_id, &c.model_id, true, window, cx);
+        }
         set_number(&f.port, c.port.into(), force, window, cx);
         set_number(&f.download_limit, c.download_limit, force, window, cx);
         set_setting(&f.idle_stop, &IDLE_STOPS, c.idle_stop_secs, window, cx);

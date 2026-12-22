@@ -45,7 +45,7 @@ impl ModelUpdates {
         origin.is_some_and(|o| {
             o.wanted.repo == wanted.repo
                 && o.wanted.path == wanted.path
-                && o.wanted.sha256 != wanted.sha256
+                && !o.wanted.is_same_version(wanted)
         })
     }
 }

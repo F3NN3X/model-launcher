@@ -22,10 +22,68 @@ pub struct Request {
     pub speed: Option<f64>,
 }
 
+/// Reads the lines of one engine.
+#[derive(Debug, Default)]
+pub struct Reader {
+    /// llama.cpp tells of a request in several lines: what is known so far, by
+    /// the number of the request.
+    open: Vec<(u64, Request)>,
+}
+
+impl Reader {
+    /// The request that `line` closes.
+    pub fn read(&mut self, line: &str) -> Option<Request> {
+        read_line(line).or_else(|| self.read_llama(line))
+    }
+
+    /// `… print_timing: id  0 | task 121 | prompt eval time = 5.91 ms / 1 tokens (…`,
+    /// the same with `eval time`, and then
+    /// `… release: id  0 | task 121 | stop processing: n_tokens = 136, …`.
+    fn read_llama(&mut self, line: &str) -> Option<Request> {
+        let (_, rest) = line.split_once(" | task ")?;
+        let (task, rest) = rest.split_once(" | ")?;
+        let (task, rest) = (task.trim().parse().ok()?, rest.trim());
+        let position = self.open.iter().position(|(open, _)| *open == task);
+        if let Some(all) = rest.strip_prefix("stop processing: n_tokens = ") {
+            let (_, request) = self.open.swap_remove(position?);
+            // The last token written is not counted there.
+            let all = number(all.split(',').next()?)? + 1;
+            let cached = all.saturating_sub(request.prompt + request.written);
+            return Some(Request {
+                prompt: request.prompt + cached,
+                cached,
+                ..request
+            });
+        }
+        let (what, took) = rest.split_once("eval time =")?;
+        let (_, took) = took.split_once(" ms / ")?;
+        let tokens = number(took.split_whitespace().next()?)?;
+        let ix = position.unwrap_or_else(|| {
+            self.open.push((task, Request::default()));
+            self.open.len() - 1
+        });
+        let request = &mut self.open[ix].1;
+        if what.is_empty() {
+            request.written = tokens;
+            request.speed = llama_speed(line).map(f64::from);
+        } else {
+            request.prompt = tokens;
+        }
+        None
+    }
+}
+
+/// The speed in llama.cpp's line on what it wrote for a request.
+pub fn llama_speed(line: &str) -> Option<f32> {
+    let (_, took) = line.split_once("|        eval time =")?;
+    let (rates, _) = took.split_once(" tokens per second")?;
+    rates.rsplit(' ').next()?.parse().ok()
+}
+
 /// A request's closing line: Basalt's
 /// `[server] s1 done  pp=8843/0c 0.4s 24591t/s  tg=600 582.3t/s …`, or ninfer's
 /// `… req#1 done | … | prompt 60 | output 80 | cache 0 (0.0%) | … | decode 65.9 tok/s`.
-pub fn read_line(line: &str) -> Option<Request> {
+fn read_line(line: &str) -> Option<Request> {
     if let Some((_, rest)) = line.split_once(" done  pp=") {
         let mut groups = rest.split("  ");
         let (prompt, cached) = groups.next()?.split_whitespace().next()?.split_once('/')?;
@@ -224,6 +282,37 @@ pub fn date(day: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of two requests at the same time.
+    #[test]
+    fn llama_cpp_tells_of_a_request_in_several_lines() {
+        let log = "\
+0.05.451.067 I slot print_timing: id  0 | task 0 | prompt eval time =      43.75 ms /    17 tokens (    2.57 ms per token,   388.58 tokens per second)
+0.05.451.078 I slot print_timing: id  0 | task 0 |        eval time =     598.86 ms /   120 tokens (    5.03 ms per token,   198.71 tokens per second)
+0.06.067.255 I slot print_timing: id  1 | task 121 | prompt eval time =       5.91 ms /     1 tokens (    5.91 ms per token,   169.23 tokens per second)
+0.05.451.079 I slot print_timing: id  0 | task 0 |       total time =     642.61 ms /   137 tokens
+0.05.451.149 I slot      release: id  0 | task 0 | stop processing: n_tokens = 136, truncated = 0
+0.06.067.261 I slot print_timing: id  1 | task 121 |        eval time =     589.21 ms /   120 tokens (    4.95 ms per token,   201.97 tokens per second)
+0.06.067.277 I slot      release: id  1 | task 121 | stop processing: n_tokens = 136, truncated = 0
+0.07.000.000 I slot      release: id  1 | task 300 | stop processing: n_tokens = 5, truncated = 0";
+        let mut reader = Reader::default();
+        let done: Vec<_> = log.lines().filter_map(|line| reader.read(line)).collect();
+        let request = |cached, speed: f64| (17, cached, 120, Some(speed));
+        let found: Vec<_> = done
+            .iter()
+            .map(|r| {
+                (
+                    r.prompt,
+                    r.cached,
+                    r.written,
+                    r.speed.map(|s| (s * 100.).round() / 100.),
+                )
+            })
+            .collect();
+        assert_eq!(found, [request(0, 198.71), request(16, 201.97)]);
+        assert_eq!(llama_speed(log.lines().nth(1).unwrap()), Some(198.71));
+        assert_eq!(llama_speed(log.lines().next().unwrap()), None);
+    }
 
     #[test]
     fn done_lines_of_all_engines_are_read() {

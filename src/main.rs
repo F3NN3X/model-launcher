@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod advice;
+mod aider;
 mod apps;
 mod bench;
 mod claude;
@@ -13,6 +15,7 @@ mod family;
 mod files;
 mod fit;
 mod gate;
+mod gguf;
 mod hub;
 mod instance;
 mod jobs;
@@ -24,7 +27,9 @@ mod preset;
 mod preset_file;
 mod process;
 mod relay;
+mod remote;
 mod report;
+mod request;
 mod secrets;
 mod server;
 mod startup;

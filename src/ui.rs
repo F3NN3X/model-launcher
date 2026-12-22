@@ -98,6 +98,9 @@ pub mod color {
     pub fn ninfer_all() -> Hsla {
         pick(0xF095C4, 0xA82C70)
     }
+    pub fn llama() -> Hsla {
+        pick(0x7FD1C0, 0x14776A)
+    }
 }
 
 /// The kit's theme with these colours mapped onto gpui-component's tokens, so
@@ -307,6 +310,8 @@ pub fn engine_tag(engine: Engine) -> Div {
         Engine::Basalt => color::basalt(),
         Engine::Ninfer => color::ninfer(),
         Engine::NinferAll => color::ninfer_all(),
+        Engine::LlamaCpp => color::llama(),
+        Engine::Other => color::text_secondary(),
     };
     tag(engine.name(), color)
 }
@@ -363,6 +368,57 @@ pub fn pressable(id: impl Into<ElementId>, name: impl Into<SharedString>) -> But
         .border_color(transparent_black())
         .cursor_pointer()
         .focus_visible(|el| el.border_color(color::text()))
+}
+
+/// A row that folds the settings below it out and in. Those that few need are
+/// behind one, so that a page starts with what matters.
+pub fn fold(
+    id: &'static str,
+    title: &'static str,
+    about: impl Into<SharedString>,
+    is_open: bool,
+) -> Button {
+    let icon = if is_open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    pressable(id, title)
+        .justify_start()
+        .w_full()
+        .gap(px(10.))
+        .min_h(px(44.))
+        .px(px(12.))
+        .rounded(px(12.))
+        .hover(|el| el.bg(color::card()))
+        .child(
+            Icon::new(icon)
+                .size(px(16.))
+                .text_color(color::text_muted()),
+        )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(10.))
+                .items_baseline()
+                .child(text(div(), BODY).flex_none().child(title))
+                .child(description(about).min_w_0().truncate()),
+        )
+}
+
+/// One of several views of a page.
+pub fn tab(id: &'static str, label: &'static str, selected: bool) -> Button {
+    pressable(id, label)
+        .min_h(px(32.))
+        .px(px(12.))
+        .rounded(px(6.))
+        .when(selected, |el| el.bg(color::raised()))
+        .when(!selected, |el| {
+            el.text_color(color::text_secondary())
+                .hover(|el| el.bg(color::card()))
+        })
+        .child(text(div(), BODY).child(label))
 }
 
 /// A sidebar navigation item.

@@ -14,7 +14,7 @@ use gpui_kit::{Context, EventEmitter, Task};
 use crate::{
     config::Config,
     engine::Engine,
-    engines, hub, launch, system,
+    engines, hub, launch, packs, system,
     transfer::{self, Control, End, Permanent, Wanted},
 };
 
@@ -33,6 +33,7 @@ pub enum Work {
     Install {
         version: String,
         archive: Wanted,
+        more: Option<Wanted>,
     },
 }
 
@@ -65,7 +66,7 @@ pub struct Job {
 
 impl Job {
     pub fn done(&self) -> u64 {
-        self.control.done.load(Relaxed)
+        self.control.before.load(Relaxed) + self.control.done.load(Relaxed)
     }
 
     pub fn is_checking(&self) -> bool {
@@ -149,16 +150,21 @@ impl Jobs {
 
     fn add(&mut self, engine: Engine, dir: PathBuf, work: Work) -> usize {
         let (file, bytes) = match &work {
-            Work::Download(wanted) => (wanted.file.clone(), wanted.bytes),
-            Work::Install { version, archive } => {
-                (format!("{} {version}", engine.name()), archive.bytes)
-            }
+            Work::Download(wanted) => (wanted.file.clone(), wanted.size()),
+            Work::Install {
+                version,
+                archive,
+                more,
+            } => (
+                format!("{} {version}", engine.name()),
+                archive.bytes + more.as_ref().map_or(0, |more| more.bytes),
+            ),
             Work::Move(from) => (
                 from.file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into(),
-                from.metadata().map_or(0, |meta| meta.len()),
+                packs::size_of(from),
             ),
         };
         self.jobs.push(Job {
@@ -267,12 +273,16 @@ impl Jobs {
         let Some(ix) = self.position(id).filter(|ix| !self.jobs[*ix].is_active()) else {
             return Ok(());
         };
-        if let Work::Download(wanted)
-        | Work::Install {
-            archive: wanted, ..
-        } = &self.jobs[ix].work
-        {
-            transfer::discard(wanted, &self.jobs[ix].dir)?;
+        let job = &self.jobs[ix];
+        match &job.work {
+            Work::Download(wanted) => transfer::discard(wanted, &job.dir)?,
+            Work::Install { archive, more, .. } => {
+                for wanted in std::iter::once(archive).chain(more) {
+                    transfer::discard(wanted, &job.dir)?;
+                    transfer::remove(&job.dir.join(&wanted.file))?;
+                }
+            }
+            Work::Move(_) => {}
         }
         self.jobs.remove(ix);
         cx.notify();
@@ -389,17 +399,21 @@ fn carry_out(
         Ok(())
     };
     match work {
-        Work::Install { version, archive } => {
+        Work::Install {
+            version,
+            archive,
+            more,
+        } => {
             // The archive, and what is in it.
             has_room(bytes * 5)?;
-            engines::install(engine, version, archive, control, PAUSE)
+            engines::install(engine, version, archive, more.as_ref(), control, PAUSE)
         }
         Work::Download(wanted) => {
             has_room(bytes)?;
             if control.done.load(Relaxed) == 0 {
                 check_format(engine, wanted)?;
             }
-            transfer::download(wanted, dir, control, |from| hub::open(wanted, from), PAUSE)
+            transfer::download(wanted, dir, control, hub::open, PAUSE)
         }
         Work::Move(from) => {
             std::fs::create_dir_all(dir)?;

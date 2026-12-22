@@ -7,13 +7,16 @@ use std::{
 };
 
 use crate::{
-    apps::{LocalModel, MODEL_ID},
-    config::Config,
+    advice::{self, Sampling},
+    apps::LocalModel,
+    config::{self, Config},
     engine::Engine,
     engines,
     family::Traits,
-    packs,
+    gguf, packs,
     preset::{Choice as _, Drafter, Kv, NgramTable, Preset},
+    remote::{self, Remote},
+    secrets::{self, Secret},
     system,
 };
 
@@ -29,12 +32,16 @@ pub struct Launch {
     /// Basalt finds its Python environment from here, ninfer its web page.
     pub dir: PathBuf,
     pub args: Vec<String>,
-    /// The engine's own.
+    /// The engine's own, which it gets when it starts; see
+    /// [`on_port`](Launch::on_port).
     pub port: u16,
-    /// The one that apps use; another one if the server is started on request.
+    /// The one that apps use, where the app itself is; see `door`.
     pub public_port: u16,
     /// What the apps that use it are told.
     pub model: LocalModel,
+    /// Where it is, if this app does not run it. The key is only there for a
+    /// start; see [`with_key`](Launch::with_key).
+    pub remote: Option<Remote>,
 }
 
 impl Launch {
@@ -47,34 +54,87 @@ impl Launch {
             .map_or_else(|| preset.clone(), |traits| traits.settled(preset));
         let mut args = match preset.engine {
             Engine::Basalt => basalt_args(config, preset, &traits.unwrap_or_default()),
-            _ => ninfer_args(config, preset),
+            Engine::Ninfer | Engine::NinferAll => ninfer_args(config, preset),
+            Engine::LlamaCpp => llama_args(config, preset),
+            Engine::Other => Vec::new(),
         };
         // Last, where they win over the same option given before.
         args.extend(split_options(&preset.extra_options));
+        let remote = remote::parse(&preset.server).ok();
+        let remote = remote
+            .filter(|_| preset.engine == Engine::Other)
+            .map(|(host, port)| Remote {
+                host,
+                port,
+                model: preset.model.clone(),
+                key: None,
+            });
         Self {
             preset: preset.name.clone(),
             engine: preset.engine,
             exe,
             dir,
             args,
-            port: config.engine_port(),
+            port: config.port,
             public_port: config.port,
             model: LocalModel {
+                id: config.id_of(preset).into(),
                 port: config.port,
                 context: preset.context.0,
                 vision: preset.has_vision(),
             },
+            remote,
         }
     }
 
     /// Whether `other` would start the same server; the preset's name is only
-    /// for show.
+    /// for show, and the engine's port does not matter to anyone.
     pub fn same_server(&self, other: &Self) -> bool {
-        self.exe == other.exe && self.args == other.args
+        let place = |launch: &Self| {
+            let remote = launch.remote.as_ref();
+            remote.map(|r| (r.host.clone(), r.port, r.model.clone()))
+        };
+        self.exe == other.exe
+            && self.public_port == other.public_port
+            && self.model.id == other.model.id
+            && self.other_args().eq(other.other_args())
+            && place(self) == place(other)
     }
 
+    /// Where the engine's port is in the arguments.
+    fn port_ix(&self) -> Option<usize> {
+        Some(self.args.iter().position(|arg| arg == "--port")? + 1)
+    }
+
+    fn other_args(&self) -> impl Iterator<Item = &String> {
+        let port = self.port_ix();
+        let args = self.args.iter().enumerate();
+        args.filter_map(move |(ix, arg)| (Some(ix) != port).then_some(arg))
+    }
+
+    /// The same, but on another port of its own.
+    pub fn on_port(mut self, port: u16) -> Self {
+        if let Some(arg) = self.port_ix().and_then(|ix| self.args.get_mut(ix)) {
+            *arg = port.to_string();
+        }
+        Self { port, ..self }
+    }
+
+    /// The same, with the key that its server asks for.
+    pub fn with_key(mut self) -> Self {
+        if let Some(remote) = &mut self.remote {
+            let address = remote::address(&remote.host, remote.port);
+            remote.key = secrets::read(Secret::Server(address));
+        }
+        self
+    }
+
+    /// The server's own address.
     pub fn url(&self) -> String {
-        format!("http://{HOST}:{}", self.port)
+        match &self.remote {
+            Some(remote) => remote::address(&remote.host, remote.port),
+            None => format!("http://{HOST}:{}", self.port),
+        }
     }
 
     /// The address for everyone else.
@@ -84,6 +144,9 @@ impl Launch {
 
     /// The command as one line, for the log.
     pub fn command_line(&self) -> String {
+        if let Some(remote) = &self.remote {
+            return format!("[launcher] using {remote:?}");
+        }
         std::iter::once(self.exe.to_string_lossy().into_owned())
             .chain(self.args.iter().cloned())
             .map(|arg| {
@@ -139,7 +202,7 @@ fn basalt_args(config: &Config, preset: &Preset, traits: &Traits) -> Vec<String>
     // Where they are already, else in the engine's own folder.
     let totals = config.model_path(preset.engine, &packs::totals_file(&preset.model));
     let mut args = Args(vec!["serve".into(), pack.to_string_lossy().into()])
-        .pair("--alias", MODEL_ID)
+        .pair("--alias", config.id_of(preset))
         .pair("--max-context", preset.context.0);
     if preset.effective_kv() != Kv::Auto {
         args = args.pair("--kv", preset.effective_kv().label());
@@ -159,7 +222,7 @@ fn basalt_args(config: &Config, preset: &Preset, traits: &Traits) -> Vec<String>
     }
     args = args
         .pair("--host", HOST)
-        .pair("--port", config.engine_port())
+        .pair("--port", config.port)
         // clamp max_tokens to the remaining context instead of a 400.
         .flag("--fit-max-tokens")
         // without it the web console's totals reset on every restart.
@@ -174,7 +237,7 @@ fn basalt_args(config: &Config, preset: &Preset, traits: &Traits) -> Vec<String>
         Drafter::Dflash2 => args.pair("--drafter", "dflash2"),
         Drafter::Mtp => args.pair("--drafter", "mtp"),
         Drafter::Off => args.pair("--spec", 0),
-        Drafter::Own => args,
+        Drafter::Own | Drafter::File => args,
     }
     .0
 }
@@ -182,7 +245,7 @@ fn basalt_args(config: &Config, preset: &Preset, traits: &Traits) -> Vec<String>
 fn ninfer_args(config: &Config, preset: &Preset) -> Vec<String> {
     let model = config.model_path(preset.engine, &preset.model);
     let mut args = Args(vec![model.to_string_lossy().into()])
-        .pair("--model-id", MODEL_ID)
+        .pair("--model-id", config.id_of(preset))
         .pair("--max-context", preset.context.0)
         // for requests that name no limit.
         .pair("--default-max-tokens", 32_768)
@@ -193,7 +256,7 @@ fn ninfer_args(config: &Config, preset: &Preset) -> Vec<String> {
         // so agents sharing a system prompt do not evict each other's.
         .pair("--max-shared-prefixes", 16)
         .pair("--host", HOST)
-        .pair("--port", config.engine_port())
+        .pair("--port", config.port)
         .flag("--cors")
         .flag("--preserve-thinking")
         .pair("--max-pending-requests", 50)
@@ -216,11 +279,55 @@ fn ninfer_args(config: &Config, preset: &Preset) -> Vec<String> {
             .flag("--webui")
             .pair("--webui-dir", page.to_string_lossy());
     }
-    if let Some(table) = config.ngram_table(preset.engine, &preset.model) {
+    if let Some(table) = config.companion(preset.engine, &preset.model) {
         args = args.pair("--ngram-table", table.to_string_lossy());
     }
     if preset.has_vision() {
         args = args.flag("--vision");
+    }
+    args.0
+}
+
+/// How many layers go on the card is left to llama.cpp, which fits them to the
+/// memory that is free.
+fn llama_args(config: &Config, preset: &Preset) -> Vec<String> {
+    let model = config.model_path(preset.engine, &preset.model);
+    let mut args = Args(vec!["--model".into(), model.to_string_lossy().into()])
+        .pair("--alias", config.id_of(preset))
+        .pair("--ctx-size", preset.context.0)
+        .pair("--parallel", preset.parallel)
+        // else each request only gets its part of the context.
+        .flag("--kv-unified")
+        .pair("--cache-type-k", preset.kv.label())
+        .pair("--cache-type-v", preset.kv.label())
+        .pair("--host", HOST)
+        .pair("--port", config.port);
+    if preset.drafter == Drafter::Mtp {
+        args = args.pair("--spec-type", "draft-mtp");
+    }
+    if preset.drafter == Drafter::File
+        && let Some(draft) = config.draft_model(preset.engine, &preset.model)
+    {
+        args = args.pair("--model-draft", draft.to_string_lossy());
+        // It finds the other kinds out by itself.
+        if draft
+            .file_name()
+            .is_some_and(|file| packs::is_mtp(&file.to_string_lossy()))
+        {
+            args = args.pair("--spec-type", "draft-mtp");
+        }
+    }
+    for (name, value) in preset.sampling.iter().flat_map(Sampling::values) {
+        args = args.pair(&format!("--{name}"), value);
+    }
+    let template = preset.template.as_deref().map(advice::template_path);
+    if let Some(template) = template.filter(|path| path.is_file()) {
+        args = args.pair("--chat-template-file", template.to_string_lossy());
+    }
+    if preset.has_vision()
+        && let Some(projector) = config.companion(preset.engine, &preset.model)
+    {
+        args = args.pair("--mmproj", projector.to_string_lossy());
     }
     args.0
 }
@@ -238,8 +345,30 @@ pub fn problem(config: &Config, preset: &Preset, own_ports: &[u16]) -> Option<St
     if preset.model.is_empty() {
         return Some("Choose a model for this preset first.".into());
     }
+    if let Some(why) = id_problem(config, preset) {
+        return Some(why);
+    }
     let launch = Launch::new(config, preset);
+    let taken = |port: u16| {
+        if own_ports.contains(&port) {
+            return None;
+        }
+        system::port_owner(port).map(|owner| {
+            format!(
+                "Port {port} is already used by {owner}. Stop it first, or change the port in Settings."
+            )
+        })
+    };
     let engine = preset.engine;
+    if engine == Engine::Other {
+        return match remote::parse(&preset.server) {
+            Err(why) => Some(format!("{why}.")),
+            Ok((host, port)) if port == config.port && remote::is_here(&host) => {
+                Some("That is this app's own address.".into())
+            }
+            Ok(_) => taken(launch.public_port),
+        };
+    }
     if !launch.exe.is_file() {
         return Some(format!(
             "{} was not found at {}. Install it on the Engines page, or check its folder in Settings.",
@@ -254,29 +383,41 @@ pub fn problem(config: &Config, preset: &Preset, own_ports: &[u16]) -> Option<St
         ));
     }
     let model = config.model_path(engine, &preset.model);
-    if !model.is_file() {
+    if let Some(missing) = packs::missing_part(&model) {
         return Some(format!(
             "The model needs {}, which was not found.",
-            model.display()
+            missing.display()
         ));
     }
     if packs::needs_table(engine, &preset.model)
-        && config.ngram_table(engine, &preset.model).is_none()
+        && config.companion(engine, &preset.model).is_none()
     {
         return Some("This model needs its n-gram table. Get it on the Models page.".into());
     }
-    if engine.is_ninfer() && !loads(engine, &read_head(&model)) {
+    if engine != Engine::Basalt && !loads(engine, &read_head(&model)) {
         return Some(format!("{} {}", preset.model, wrong_version(engine)));
     }
-    let port = launch.port;
-    if own_ports.contains(&port) {
-        return None;
+    // The engine itself gets a port that is free.
+    taken(launch.public_port)
+}
+
+/// Why apps could not tell `preset` from others by its name.
+fn id_problem(config: &Config, preset: &Preset) -> Option<String> {
+    let id = config.id_of(preset);
+    if !config::is_model_id(id) {
+        return Some(format!(
+            "“{id}” cannot be a model id. Use up to 64 letters, digits and . _ - : /"
+        ));
     }
-    system::port_owner(port).map(|owner| {
-        format!(
-            "Port {port} is already used by {owner}. Stop it first, or change the port in Settings."
-        )
-    })
+    let other = config
+        .presets
+        .iter()
+        .filter(|_| !config.is_shared(preset))
+        .find(|other| other.name != preset.name && config.id_of(other) == id)?;
+    Some(format!(
+        "The preset “{}” is also served as {id}. Give one of them another model id.",
+        other.name
+    ))
 }
 
 fn read_head(path: &Path) -> [u8; HEAD] {
@@ -288,7 +429,10 @@ fn read_head(path: &Path) -> [u8; HEAD] {
 /// Whether the engine loads a file that starts with `head`: a `.ninfer` one has
 /// "NINFER" and two bytes for its version, of which only the fork knows 4.
 pub fn loads(engine: Engine, head: &[u8; HEAD]) -> bool {
-    loads_version(engine, version(head))
+    match engine {
+        Engine::LlamaCpp => head.starts_with(gguf::MAGIC),
+        _ => loads_version(engine, version(head)),
+    }
 }
 
 pub fn version(head: &[u8; HEAD]) -> Option<u16> {
@@ -298,7 +442,7 @@ pub fn version(head: &[u8; HEAD]) -> Option<u16> {
 
 pub fn loads_version(engine: Engine, version: Option<u16>) -> bool {
     match engine {
-        Engine::Basalt => true,
+        Engine::Basalt | Engine::LlamaCpp | Engine::Other => true,
         Engine::Ninfer => version == Some(3),
         Engine::NinferAll => matches!(version, Some(3 | 4)),
     }
@@ -322,6 +466,8 @@ mod tests {
             basalt_models_dir: r"E:\basalt-models".into(),
             ninfer_dir: r"E:\ninfer".into(),
             ninfer_all_dir: r"E:\fork".into(),
+            llama_dir: r"E:\llama".into(),
+            model_id: "my-model".into(),
             ..Config::default()
         }
     }
@@ -345,7 +491,7 @@ mod tests {
     fn the_default_basalt_command() {
         assert_eq!(
             args(shockem()),
-            r"serve E:\basalt-models\Shockem-Qwen4-35B-A3B-Abliterated-NVFP4.basalt --alias qwen-local --max-context 262144 --kv nvfp4 --ple-io direct --max-running 2 --resident-budget-gib 10 --host 127.0.0.1 --port 8081 --fit-max-tokens --totals-file E:\basalt-models\totals-shockem.json --vision dynamic --drafter dflash2"
+            r"serve E:\basalt-models\Shockem-Qwen4-35B-A3B-Abliterated-NVFP4.basalt --alias my-model --max-context 262144 --kv nvfp4 --ple-io direct --max-running 2 --resident-budget-gib 10 --host 127.0.0.1 --port 8081 --fit-max-tokens --totals-file E:\basalt-models\totals-shockem.json --vision dynamic --drafter dflash2"
         );
     }
 
@@ -353,7 +499,7 @@ mod tests {
     fn the_default_ninfer_command() {
         assert_eq!(
             args(ninfer(Engine::Ninfer, "qwen3_8_27b_nvfp4.ninfer")),
-            r"E:\ninfer\models\qwen3_8_27b_nvfp4.ninfer --model-id qwen-local --max-context 160000 --default-max-tokens 32768 --max-concurrency 2 --prefill-chunk 4096 --max-shared-prefixes 16 --host 127.0.0.1 --port 8081 --cors --preserve-thinking --max-pending-requests 50 --pending-timeout-ms 3000000 --kv-dtype k8v4 --spec mtp --draft-tokens 4 --lm-head-draft --webui --webui-dir E:\ninfer\models\webui"
+            r"E:\ninfer\models\qwen3_8_27b_nvfp4.ninfer --model-id my-model --max-context 160000 --default-max-tokens 32768 --max-concurrency 2 --prefill-chunk 4096 --max-shared-prefixes 16 --host 127.0.0.1 --port 8081 --cors --preserve-thinking --max-pending-requests 50 --pending-timeout-ms 3000000 --kv-dtype k8v4 --spec mtp --draft-tokens 4 --lm-head-draft --webui --webui-dir E:\ninfer\models\webui"
         );
     }
 
@@ -437,6 +583,105 @@ mod tests {
             ..int8
         };
         assert!(args(million).contains("--kv nvfp4"));
+    }
+
+    #[test]
+    fn the_llama_cpp_command_has_the_image_reader_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            models_folder: Some(dir.path().into()),
+            ..config()
+        };
+        let own = config.models_dir(Engine::LlamaCpp);
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("Mini-Q4_K_M.gguf"), "").unwrap();
+        let preset = Preset::default().with_model(Engine::LlamaCpp, "Mini-Q4_K_M.gguf".into());
+        let args = || Launch::new(&config, &preset).args[2..].join(" ");
+        let usual = "--alias my-model --ctx-size 32768 --parallel 2 --kv-unified --cache-type-k q8_0 --cache-type-v q8_0 --host 127.0.0.1 --port 8081";
+        assert_eq!(args(), usual);
+        let projector = own.join("mmproj-Mini-F16.gguf");
+        fs::write(&projector, "").unwrap();
+        assert_eq!(args(), format!("{usual} --mmproj {}", projector.display()));
+    }
+
+    #[test]
+    fn llama_cpp_gets_the_draft_model_and_the_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            models_folder: Some(dir.path().into()),
+            ..config()
+        };
+        let own = config.models_dir(Engine::LlamaCpp);
+        fs::create_dir_all(&own).unwrap();
+        let preset = Preset {
+            drafter: Drafter::File,
+            sampling: Some(Sampling {
+                temperature: Some(0.7),
+                top_k: Some(20.),
+                ..Sampling::default()
+            }),
+            ..Preset::default().with_model(Engine::LlamaCpp, "Mini-Q4_K_M.gguf".into())
+        };
+        let line = || Launch::new(&config, &preset).args.join(" ");
+        assert!(line().ends_with("--temp 0.7 --top-k 20") && !line().contains("draft"));
+        fs::write(own.join("dflash-Mini-Q8_0.gguf"), "").unwrap();
+        assert!(line().contains("dflash-Mini-Q8_0.gguf") && !line().contains("--spec-type"));
+        fs::remove_file(own.join("dflash-Mini-Q8_0.gguf")).unwrap();
+        fs::write(own.join("mtp-Mini-Q8_0.gguf"), "").unwrap();
+        assert!(line().contains("mtp-Mini-Q8_0.gguf --spec-type draft-mtp"));
+    }
+
+    #[test]
+    fn a_preset_with_its_own_name_runs_on_any_port() {
+        let own = Preset {
+            own_id: "small".into(),
+            ..shockem()
+        };
+        let launch = Launch::new(&config(), &own);
+        assert_eq!(launch.model.id, "small");
+        let elsewhere = launch.clone().on_port(9000);
+        assert!(elsewhere.args.join(" ").contains("--alias small"));
+        assert!(elsewhere.args.join(" ").contains("--port 9000") && elsewhere.port == 9000);
+        assert!(launch.same_server(&elsewhere));
+        assert!(!launch.same_server(&Launch::new(&config(), &shockem())));
+
+        let two = Config {
+            presets: ["a", "b"]
+                .map(|name| Preset {
+                    name: name.into(),
+                    ..own.clone()
+                })
+                .into(),
+            ..config()
+        };
+        let why = problem(&two, &two.presets[0], &[]).unwrap();
+        assert!(why.contains("“b”"), "{why}");
+        let bad = Preset {
+            own_id: "a b".into(),
+            ..own
+        };
+        assert!(problem(&config(), &bad, &[]).unwrap().contains("model id"));
+    }
+
+    #[test]
+    fn a_server_elsewhere_needs_an_address_that_is_not_this_app() {
+        let at = |server: &str| {
+            let preset = Preset {
+                server: server.into(),
+                ..Preset::default().with_model(Engine::Other, "llama3:8b".into())
+            };
+            let config = Config {
+                port: 1,
+                ..config()
+            };
+            let remote = Launch::new(&config, &preset).remote;
+            (remote, problem(&config, &preset, &[1]))
+        };
+        let (remote, why) = at("http://192.168.1.5:11434");
+        assert_eq!(why, None);
+        assert_eq!(remote.unwrap().model, "llama3:8b");
+        assert!(at("http://localhost:1").1.unwrap().contains("own address"));
+        assert!(at("https://a").1.is_some() && at("").1.is_some());
     }
 
     #[test]
