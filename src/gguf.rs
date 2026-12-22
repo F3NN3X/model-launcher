@@ -9,6 +9,12 @@ pub const MAGIC: &[u8; 4] = b"GGUF";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Facts {
+    /// The kind of model, such as "qwen35".
+    pub arch: String,
+    /// It turns text into numbers to search by, and does not chat.
+    pub embeds: bool,
+    /// It is only a change to a model of its kind, made by training (LoRA).
+    pub is_adapter: bool,
     /// The longest context it was made for.
     pub context: Option<u32>,
     /// It can keep some of its weights in RAM without being slow.
@@ -49,7 +55,13 @@ pub fn read(path: &Path) -> Option<Facts> {
         Some(value) => value.number().unwrap_or(heads) * layers,
         None => heads * layers,
     };
+    // How the numbers of all tokens become one: 1 to 3. 4 only orders texts.
+    let embeds = number("pooling_type").is_some_and(|how| (1..=3).contains(&how));
+    let is_adapter = values.get("general.type") == Some(&Value::Text("adapter".into()));
     Some(Facts {
+        arch: arch.into(),
+        embeds,
+        is_adapter,
         context: number("context_length").and_then(|n| n.try_into().ok()),
         has_experts: number("expert_count").is_some_and(|n| n > 0),
         has_mtp: number("nextn_predict_layers").is_some_and(|n| n > 0),
@@ -178,6 +190,40 @@ pub mod tests {
         // Cut off in the middle, as a long list is.
         text(&mut out, "tokenizer.ggml.tokens");
         out
+    }
+
+    /// The start of a LoRA adapter for models of the kind `arch`.
+    pub fn adapter(arch: &str) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out.extend(3u64.to_le_bytes());
+        for (key, value) in [
+            ("general.architecture", arch),
+            ("general.type", "adapter"),
+            ("adapter.type", "lora"),
+        ] {
+            text(&mut out, key);
+            out.extend(8u32.to_le_bytes());
+            text(&mut out, value);
+        }
+        out
+    }
+
+    #[test]
+    fn a_file_says_whether_it_chats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        let facts = |bytes: Vec<u8>| {
+            fs::write(&path, bytes).unwrap();
+            read(&path).unwrap()
+        };
+        let chat = facts(file("qwen35", &[("block_count", 1)]));
+        assert!(!chat.embeds && !chat.is_adapter && chat.arch == "qwen35");
+        assert!(facts(file("bert", &[("pooling_type", 2)])).embeds);
+        assert!(!facts(file("bert", &[("pooling_type", 4)])).embeds);
+        let lora = facts(adapter("qwen35"));
+        assert!(lora.is_adapter && lora.arch == "qwen35");
     }
 
     #[test]

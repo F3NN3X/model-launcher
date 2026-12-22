@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{engine::Engine, transfer::UNFINISHED};
+use crate::{engine::Engine, family, transfer::UNFINISHED};
 
 /// A model this app knows more about than its file name says.
 struct Known {
@@ -367,6 +367,8 @@ pub struct Pack {
     pub file: String,
     /// Of all its parts, if it is in several.
     pub bytes: u64,
+    /// A LoRA adapter, which the file itself says.
+    pub is_adapter: bool,
 }
 
 impl Pack {
@@ -374,9 +376,10 @@ impl Pack {
         self.dir.join(&self.file)
     }
 
-    /// An n-gram table, image reader or draft model, which cannot run by itself.
+    /// An n-gram table, image reader, draft model or adapter, which cannot run
+    /// by itself.
     pub fn is_table(&self) -> bool {
-        is_table(&self.file)
+        is_table(&self.file) || self.is_adapter
     }
 }
 
@@ -403,6 +406,8 @@ pub fn scan(engine: Engine, dir: &Path) -> Vec<Pack> {
                 dir: dir.into(),
                 file,
                 bytes: size_of(&path),
+                is_adapter: engine == Engine::LlamaCpp
+                    && family::traits(&path).is_some_and(|traits| traits.is_adapter()),
             })
         })
         .collect();

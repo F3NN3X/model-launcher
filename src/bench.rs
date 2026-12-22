@@ -30,6 +30,11 @@ pub struct Speed {
     pub settings: String,
 }
 
+/// It is repeated this often, as the numbers differ each time, unless the first
+/// ones took so long that the user would wait for minutes.
+const ROUNDS: usize = 5;
+const PATIENCE: Duration = Duration::from_secs(15);
+
 /// Tokens read and written per second by the server at `url`, which
 /// serves it as `model`.
 pub fn run(url: &str, model: &str) -> Result<(f32, f32)> {
@@ -54,9 +59,24 @@ pub fn run(url: &str, model: &str) -> Result<(f32, f32)> {
     };
     // The first request after a start sets things up, which is not counted.
     ask("Hello", 16)?.body_mut().read_to_string()?;
-    let prompt = prompt();
+    let began = Instant::now();
+    let mut found = vec![measure(|| ask(&prompt(), ANSWER))?];
+    while found.len() < ROUNDS && began.elapsed() < PATIENCE {
+        found.push(measure(|| ask(&prompt(), ANSWER))?);
+    }
+    let (read, write): (Vec<f32>, Vec<f32>) = found.into_iter().unzip();
+    Ok((middle(read), middle(write)))
+}
+
+fn middle(mut all: Vec<f32>) -> f32 {
+    all.sort_by(f32::total_cmp);
+    all[all.len() / 2]
+}
+
+/// The speeds of one answer, which `ask` begins.
+fn measure(ask: impl FnOnce() -> Result<ureq::http::Response<ureq::Body>>) -> Result<(f32, f32)> {
     let started = Instant::now();
-    let answer = ask(&prompt, ANSWER)?;
+    let answer = ask()?;
     let mut first = None;
     let mut last = started;
     let mut usage = None;
@@ -111,8 +131,9 @@ fn counts(event: &Value) -> Option<(u64, u64)> {
     ))
 }
 
-/// It starts with the time, so that nothing of it is in the engine's cache.
-fn prompt() -> String {
+/// A log of about 8,000 tokens in which nothing stands out. It starts with the
+/// time, so that nothing of it is in the engine's cache.
+pub fn log() -> Vec<String> {
     const THINGS: [&str; 7] = [
         "lantern", "harbour", "ledger", "orchard", "signal", "kettle", "atlas",
     ];
@@ -126,15 +147,21 @@ fn prompt() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());
-    let mut text = format!("Log {now}.\n");
-    for ix in 0..LINES {
+    let entries = (0..LINES).map(|ix| {
         let (thing, deed) = (THINGS[ix * 3 % THINGS.len()], DEEDS[ix * 2 % DEEDS.len()]);
-        text.push_str(&format!(
+        format!(
             "Entry {ix}: the {thing} in room {} {deed} at hour {}.\n",
             ix * 37 % 211,
             ix * 5 % 24
-        ));
-    }
+        )
+    });
+    std::iter::once(format!("Log {now}.\n"))
+        .chain(entries)
+        .collect()
+}
+
+fn prompt() -> String {
+    let mut text = log().concat();
     text.push_str(
         "\nWrite a Python program that reads this log and counts the entries for each thing, with comments. Then explain in detail how it works.",
     );
@@ -163,5 +190,6 @@ mod tests {
             (4000., 150.)
         );
         assert!(speeds(8000, 3, second, second).is_err());
+        assert_eq!(middle(vec![9., 1., 5.]), 5.);
     }
 }

@@ -82,6 +82,7 @@ mod tests {
             port: 8081,
             context: 32_768,
             vision: false,
+            embeds: false,
         };
         let line = args(&model).join(" ");
         assert!(line.contains("--model openai/my-model"));

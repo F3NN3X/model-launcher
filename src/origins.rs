@@ -103,6 +103,7 @@ mod tests {
             file: file.into(),
             dir: PathBuf::new(),
             bytes,
+            is_adapter: false,
         }
     }
 

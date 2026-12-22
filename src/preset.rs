@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::{advice::Sampling, bench::Speed, engine::Engine, family::Traits, packs, remote};
+use crate::{
+    advice::Sampling, bench::Speed, engine::Engine, family::Traits, packs, remote, trial::Skills,
+};
 
 /// A setting picked from a fixed list, which depends on the engine.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -370,12 +372,18 @@ pub struct Preset {
     /// A chat template to use for the model's own; see `advice::template`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// A LoRA adapter for the model: a file name in llama.cpp's models folder.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lora: String,
     /// How the next token is picked if an app does not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sampling: Option<Sampling>,
     /// What the last speed test found. Last, as a table has to be in TOML.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<Speed>,
+    /// What the last test for coding found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Skills>,
 }
 
 /// Measured best with Basalt on an RTX 5090 with 64 GB of RAM.
@@ -397,8 +405,10 @@ impl Default for Preset {
             own_id: String::new(),
             server: String::new(),
             template: None,
+            lora: String::new(),
             sampling: None,
             speed: None,
+            skills: None,
         }
     }
 }
@@ -413,6 +423,7 @@ impl Preset {
                 model,
                 // These were for the other model.
                 template: self.template.filter(|_| is_same),
+                lora: if is_same { self.lora } else { String::new() },
                 sampling: self.sampling.filter(|_| is_same),
                 ..self
             };
@@ -460,6 +471,7 @@ impl Preset {
             name: String::new(),
             own_id: String::new(),
             speed: None,
+            skills: None,
             ..self.clone()
         };
         let text = serde_json::to_string(&bare).unwrap_or_default();

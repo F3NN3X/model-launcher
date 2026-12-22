@@ -16,6 +16,7 @@ use crate::{
     family::{self, Traits},
     files, packs,
     preset::{IdleUnload, Preset},
+    trial::Skills,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,6 +49,8 @@ pub struct Config {
     pub on_demand: bool,
     /// How long nobody asks for anything before it is stopped then.
     pub idle_stop_secs: IdleUnload,
+    /// Keep the PC from going to sleep while a model answers.
+    pub keep_awake: bool,
     /// The preset that ran last, by name.
     pub last_run: Option<String>,
     pub theme: Theme,
@@ -126,6 +129,7 @@ impl Default for Config {
             claude_folder: None,
             on_demand: false,
             idle_stop_secs: IdleUnload(900),
+            keep_awake: true,
             last_run: None,
             theme: Theme::System,
             downloads_at_once: AtOnce(2),
@@ -378,6 +382,69 @@ impl Config {
         self
     }
 
+    /// The same for what a test for coding found.
+    pub fn with_skills(mut self, name: &str, skills: Skills) -> Self {
+        let tested = self
+            .presets
+            .iter_mut()
+            .find(|p| p.name == name && p.settings_id() == skills.settings);
+        if let Some(preset) = tested {
+            preset.skills = Some(skills);
+        }
+        self
+    }
+
+    /// `preset` with a model id of its own if its model does not chat: it would
+    /// take the place of one that does, under the name that apps chat with.
+    pub fn with_own_id(&self, preset: Preset) -> Preset {
+        const USUAL: &str = "local-embed";
+        let embeds = self.traits(&preset).is_some_and(|traits| traits.embeds());
+        if !embeds {
+            // It was only for the model before.
+            let was_given = preset.own_id == USUAL
+                || preset
+                    .own_id
+                    .strip_prefix(USUAL)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(|n| n.parse::<u32>().is_ok());
+            let own_id = if was_given {
+                String::new()
+            } else {
+                preset.own_id
+            };
+            return Preset { own_id, ..preset };
+        }
+        if !preset.own_id.trim().is_empty() {
+            return preset;
+        }
+        let is_free = |id: &String| {
+            *id != self.model_id && self.presets.iter().all(|other| self.id_of(other) != id)
+        };
+        let more = (2..).map(|n| format!("{USUAL}-{n}"));
+        let own_id = std::iter::once(USUAL.to_string()).chain(more).find(is_free);
+        Preset {
+            own_id: own_id.unwrap_or_default(),
+            ..preset
+        }
+    }
+
+    /// The LoRA adapters here that were made for the preset's kind of model.
+    pub fn adapters(&self, preset: &Preset) -> Vec<String> {
+        let Some(model) = self
+            .traits(preset)
+            .filter(|_| preset.engine == Engine::LlamaCpp)
+        else {
+            return Vec::new();
+        };
+        self.model_dirs(preset.engine)
+            .iter()
+            .flat_map(|dir| packs::scan(preset.engine, dir))
+            .filter(|pack| pack.is_adapter)
+            .filter(|pack| family::traits(&pack.path()).is_some_and(|t| t.adapts(&model)))
+            .map(|pack| pack.file)
+            .collect()
+    }
+
     /// Keep `app` up to date, or leave it alone.
     pub fn with_app(mut self, app: App, on: bool) -> Self {
         self.skipped_apps.retain(|skipped| *skipped != app);
@@ -464,6 +531,7 @@ fn load(path: &Path) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gguf;
 
     fn at(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("sub").join("config.toml")
@@ -570,6 +638,40 @@ mod tests {
         assert_eq!(found("small"), Some("own"));
         assert_eq!(found("local-model"), Some("b"));
         assert_eq!((found("bad"), found("a b")), (None, None));
+    }
+
+    #[test]
+    fn a_model_that_does_not_chat_gets_a_name_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            models_folder: Some(dir.path().into()),
+            ..Config::default()
+        };
+        let own = config.models_dir(Engine::LlamaCpp);
+        fs::create_dir_all(&own).unwrap();
+        let write = |name: &str, bytes| fs::write(own.join(name), bytes).unwrap();
+        write("e.gguf", gguf::tests::file("bert", &[("pooling_type", 1)]));
+        write("m.gguf", gguf::tests::file("qwen35", &[]));
+        write("lora.gguf", gguf::tests::adapter("qwen35"));
+        write("other.gguf", gguf::tests::adapter("llama"));
+        let preset = |model: &str| Preset::default().with_model(Engine::LlamaCpp, model.into());
+        let first = config.with_own_id(preset("e.gguf"));
+        assert_eq!(first.own_id, "local-embed");
+        let config = config.with_added(first);
+        assert_eq!(config.with_own_id(preset("e.gguf")).own_id, "local-embed-2");
+        assert_eq!(config.with_own_id(preset("m.gguf")).own_id, "");
+        // Another model in the same preset.
+        let chat = |own_id: &str| {
+            let preset = Preset {
+                own_id: own_id.into(),
+                ..preset("m.gguf")
+            };
+            config.with_own_id(preset).own_id
+        };
+        let now = ["local-embed", "local-embed-2", "local-embed-x", "mine"].map(chat);
+        assert_eq!(now, ["", "", "local-embed-x", "mine"]);
+        assert_eq!(config.adapters(&preset("m.gguf")), ["lora.gguf"]);
+        assert!(config.adapters(&Preset::default()).is_empty());
     }
 
     #[test]

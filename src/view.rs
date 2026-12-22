@@ -7,8 +7,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, WindowAppearance, div, px,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, WindowAppearance,
+    div, px,
 };
 
 use crate::{
@@ -31,6 +32,7 @@ mod background;
 mod engines_page;
 mod form;
 mod guide;
+mod help_page;
 mod hub_fit;
 mod hub_page;
 mod log_page;
@@ -40,6 +42,7 @@ mod on_demand;
 mod preset_files;
 mod preset_page;
 mod remote_servers;
+mod requests_page;
 mod server_bar;
 mod servers;
 mod settings_page;
@@ -47,12 +50,14 @@ mod sharing;
 mod sidebar;
 mod speed;
 mod token;
+mod tuning;
 mod usage_page;
 
 use app_update::AppUpdate;
 pub use background::{Opening, open};
 use engines_page::Engines;
 use form::Fields;
+use help_page::Help;
 use hub_page::Hub;
 use model_updates::ModelUpdates;
 use on_demand::OnDemand;
@@ -61,6 +66,7 @@ use servers::Servers;
 use sharing::Sharing;
 use speed::Test;
 use token::Token;
+use tuning::Tuning;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -69,12 +75,14 @@ enum Page {
     Preset,
     Log,
     Usage,
+    Requests,
     Models,
     /// Finding models to download.
     Hub,
     Engines,
     Apps,
     Settings,
+    Help,
 }
 
 pub struct Launcher {
@@ -87,6 +95,7 @@ pub struct Launcher {
     tables: Vec<Pack>,
     jobs: Entity<Jobs>,
     hub: Hub,
+    help: Help,
     token: Token,
     model_updates: ModelUpdates,
     app_update: AppUpdate,
@@ -108,6 +117,8 @@ pub struct Launcher {
     /// The presets were checked against their models since the last scan.
     adapted: bool,
     test: Test,
+    /// The last search for the fastest settings, also after its end.
+    tuning: Option<Tuning>,
     monitor: Entity<Monitor>,
     low_ram: LowRamAlarm,
     starts_with_windows: bool,
@@ -128,6 +139,8 @@ impl Launcher {
         let monitor = cx.new(Monitor::new);
         let (fields, mut subs) = Fields::new(&config, &packs, window, cx);
         subs.extend(hub_subs);
+        let (help, help_sub) = Help::new(window, cx);
+        subs.push(help_sub);
         subs.extend([
             cx.observe(&jobs, |_, _, cx| cx.notify()),
             cx.subscribe_in(&jobs, window, Self::on_job_finished),
@@ -154,6 +167,7 @@ impl Launcher {
             tables,
             jobs,
             hub,
+            help,
             token: Token::load(),
             model_updates: ModelUpdates::load(),
             app_update: AppUpdate::default(),
@@ -170,6 +184,7 @@ impl Launcher {
             in_guide: false,
             adapted: false,
             test: Test::default(),
+            tuning: None,
             monitor,
             low_ram: LowRamAlarm::default(),
             starts_with_windows: startup::enabled(),
@@ -213,6 +228,7 @@ impl Launcher {
         if (before.on_demand, before.port, ids(&before)) != (now.on_demand, now.port, ids(now)) {
             self.sync_on_demand(cx);
         }
+        self.check_tuning(&before.presets, cx);
         let downloads = |c: &Config| (c.downloads_at_once, c.download_limit);
         if downloads(&before) != downloads(&self.config) {
             self.apply_download_settings(cx);
@@ -250,7 +266,7 @@ impl Launcher {
             }
             Page::Models => self.check_models(cx),
             Page::Guide => self.prepare_guide(cx),
-            Page::Preset | Page::Log | Page::Usage => {}
+            Page::Preset | Page::Log | Page::Usage | Page::Requests | Page::Help => {}
         }
         cx.notify();
     }
@@ -275,6 +291,7 @@ impl Launcher {
             own_id: String::new(),
             ..preset
         };
+        let copy = self.config.with_own_id(copy);
         self.replace_presets(self.config.clone().with_added(copy), window, cx);
     }
 
@@ -358,6 +375,7 @@ impl Launcher {
         let was_for = self.config.traits(&preset);
         let engine = preset.engine;
         let preset = preset.with_model(pack.engine, pack.file.clone());
+        let preset = self.config.with_own_id(preset);
         match self.config.traits(&preset) {
             Some(now) if was_for.is_some_and(|was| was.is_kin(&now)) => now.adapted(&preset, pc),
             Some(now) => now.best(&preset, pc),
@@ -474,9 +492,15 @@ impl Render for Launcher {
             Page::Engines => scrolling(self.save_warning(), self.engines_page(cx)),
             Page::Apps => scrolling(self.save_warning(), self.apps_page(cx)),
             Page::Settings => scrolling(self.save_warning(), self.settings_page(cx)),
+            Page::Help => div()
+                .id(("help-view", self.help.view()))
+                .size_full()
+                .child(scrolling(self.save_warning(), self.help_page(cx)))
+                .into_any_element(),
             Page::Log => self.log_page(cx),
             Page::Guide => scrolling(self.save_warning(), self.guide_page(cx)),
             Page::Usage => scrolling(self.save_warning(), self.usage_page(cx)),
+            Page::Requests => scrolling(self.save_warning(), self.requests_page(cx)),
         };
         v_flex()
             .size_full()

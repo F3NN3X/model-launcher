@@ -12,11 +12,12 @@ use super::{Launcher, Page};
 use crate::ui;
 
 impl Launcher {
-    /// The usage and the log are both about what the servers did.
+    /// These are all about what the servers did.
     pub(super) fn activity_tabs(&self, cx: &Context<Self>) -> Div {
         let tabs = [
             (Page::Usage, "tab-usage", "Usage"),
             (Page::Log, "tab-log", "Server log"),
+            (Page::Requests, "tab-requests", "Requests"),
         ];
         h_flex().gap(px(4.)).children(tabs.map(|(page, id, label)| {
             ui::tab(id, label, self.page == page)

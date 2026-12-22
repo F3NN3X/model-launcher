@@ -24,6 +24,7 @@ use gpui_kit::{
 use super::{Launcher, Page, background::notify};
 use crate::{
     engine::Engine,
+    family,
     jobs::{Finished, Job, Jobs, State, Work, gib},
     packs::{self, Pack},
     preset::Preset,
@@ -260,20 +261,28 @@ impl Launcher {
         let name = packs::name(&pack.file).to_string();
         let mut about = vec![gib(pack.bytes)];
         if pack.is_table() {
-            let what = if packs::is_projector(&pack.file) {
+            let what = if pack.is_adapter {
+                "LoRA adapter"
+            } else if packs::is_projector(&pack.file) {
                 "image reader"
             } else if packs::is_draft(&pack.file) {
                 "draft model"
             } else {
                 "n-gram table"
             };
-            about.push(format!("{what}, used by the models it fits"));
+            about.push(match pack.is_adapter {
+                true => format!("{what}, to choose under More settings of a preset"),
+                false => format!("{what}, used by the models it fits"),
+            });
         } else {
             about.push(match self.presets_of(pack).count() {
                 0 => "no presets".into(),
                 1 => "1 preset".into(),
                 n => format!("{n} presets"),
             });
+        }
+        if family::traits(&pack.path()).is_some_and(|traits| traits.embeds()) {
+            about.push("makes code searchable".into());
         }
         if pack.dir != self.config.models_dir(engine) {
             about.push(format!("in {}", pack.dir.display()));

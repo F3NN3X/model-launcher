@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashSet,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -12,14 +13,15 @@ use gpui_kit::{
     AnyElement, Context, Entity, ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 
-use super::{Launcher, speed::Test};
+use super::Launcher;
 use crate::{
     config::Config,
     door::{Door, Route, To},
     engine::Engine,
     preset::Preset,
     server::{Server, Status},
-    ui, usage,
+    system, ui, usage,
+    watch::Watch,
 };
 
 const POLL: Duration = Duration::from_secs(5);
@@ -27,6 +29,8 @@ const POLL: Duration = Duration::from_secs(5);
 const ROOM_POLL: Duration = Duration::from_secs(2);
 /// How long nobody has used a model before it makes room for another.
 const UNUSED: Duration = Duration::from_secs(5);
+/// An engine can be silent for this long while it reads a very long prompt.
+const SILENT: Duration = Duration::from_secs(300);
 /// Until the figure for the video memory is a new one.
 const MEASURED: Duration = Duration::from_secs(4);
 
@@ -39,6 +43,7 @@ enum State {
 pub(super) struct OnDemand {
     state: State,
     wakes: Sender<String>,
+    pub watch: Arc<Watch>,
     /// The models that the user stopped, so requests do not start them.
     pub held: HashSet<String>,
     /// Those that wait until others have made room for them.
@@ -91,7 +96,11 @@ impl OnDemand {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
-                if this.update(cx, |this, cx| this.stop_if_quiet(cx)).is_err() {
+                let looked = this.update(cx, |this, cx| {
+                    this.stop_if_quiet(cx);
+                    this.keep_awake(cx);
+                });
+                if looked.is_err() {
                     return;
                 }
             }
@@ -100,6 +109,7 @@ impl OnDemand {
         Self {
             state: State::Closed,
             wakes,
+            watch: Arc::default(),
             held: HashSet::new(),
             waiting: HashSet::new(),
             freed: None,
@@ -145,7 +155,10 @@ impl Launcher {
             // Closed first, as it may hold what the next one needs.
             self.on_demand.state = State::Closed;
             self.on_demand.state = match Door::open(port, self.on_demand.wakes.clone()) {
-                Ok(door) => State::Open(door),
+                Ok(door) => {
+                    door.show_to(&self.on_demand.watch);
+                    State::Open(door)
+                }
                 Err(err) => State::Failed(format!("Port {port} could not be opened: {err}").into()),
             };
         }
@@ -218,6 +231,9 @@ impl Launcher {
             _ if self.on_demand.held.contains(id) => {
                 "The server was stopped in Model Launcher. Start it there".to_string()
             }
+            _ if self.is_tuned(id) => {
+                "Model Launcher is looking for the fastest settings. Try again later".to_string()
+            }
             _ if !self.config.on_demand => format!(
                 "“{id}” is not running. Start it in Model Launcher, or switch on in its settings that apps may"
             ),
@@ -275,6 +291,7 @@ impl Launcher {
         let unused = others
             .iter()
             .filter(|(server, _)| is(server, Status::Ready) || is(server, Status::Asleep))
+            .filter(|(_, launch)| !self.is_tuned(&launch.model.id))
             .filter_map(|(server, launch)| Some((server, door.quiet_for(&launch.model.id)?)))
             .filter(|(_, quiet)| *quiet >= UNUSED)
             .max_by_key(|(_, quiet)| *quiet);
@@ -285,6 +302,22 @@ impl Launcher {
         true
     }
 
+    /// Keep the PC from going to sleep by itself while a model answers.
+    fn keep_awake(&self, cx: &Context<Self>) {
+        let State::Open(door) = &self.on_demand.state else {
+            return;
+        };
+        let is_busy = |id: &str| door.quiet_for(id).is_none_or(|quiet| quiet < SILENT);
+        let mut running = self.servers.running(cx).into_iter();
+        let answers = running.any(|(server, launch)| {
+            let is_up = matches!(server.read(cx).status(), Status::Ready | Status::Asleep);
+            is_up && is_busy(&launch.model.id)
+        });
+        if self.config.keep_awake && (answers || !self.test.is_none()) {
+            system::stay_awake();
+        }
+    }
+
     fn stop_if_quiet(&mut self, cx: &mut Context<Self>) {
         // Also written now and then, in case the computer goes down.
         self.usage.save();
@@ -292,7 +325,7 @@ impl Launcher {
         let State::Open(door) = &self.on_demand.state else {
             return;
         };
-        if !self.config.on_demand || limit.is_zero() || self.test != Test::None {
+        if !self.config.on_demand || limit.is_zero() || !self.test.is_none() {
             return;
         }
         let quiet: Vec<_> = self
@@ -319,7 +352,7 @@ impl Launcher {
         let Some(name) = server.read(cx).launch().map(|l| l.preset.clone()) else {
             return;
         };
-        if self.test == Test::Running(name.clone()) {
+        if self.test.asks(&name) {
             return;
         }
         for request in done {

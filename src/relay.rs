@@ -68,33 +68,42 @@ pub fn read_head(
     }
 }
 
+/// Who sent a piece.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Side {
+    Client,
+    Engine,
+}
+
 /// Pass on what both sides send until either is done. `moved` is told of every
 /// piece.
 pub fn join(
     client: TcpStream,
     engine: TcpStream,
     closed: &Arc<AtomicBool>,
-    moved: impl Fn() + Clone + Send + 'static,
+    moved: impl Fn(Side, &[u8]) + Clone + Send + 'static,
 ) -> io::Result<()> {
     let upload = {
         let (client, engine) = (client.try_clone()?, engine.try_clone()?);
         let (closed, moved) = (closed.clone(), moved.clone());
-        std::thread::spawn(move || pass_on(client, engine, &closed, moved))
+        std::thread::spawn(move || {
+            pass_on(client, engine, &closed, |piece| moved(Side::Client, piece))
+        })
     };
-    pass_on(engine, client, closed, moved);
+    pass_on(engine, client, closed, |piece| moved(Side::Engine, piece));
     let _ = upload.join();
     Ok(())
 }
 
 /// Ends both sides when either does: the engine then stops writing an answer
 /// that nobody waits for.
-fn pass_on(mut from: TcpStream, mut to: TcpStream, closed: &AtomicBool, moved: impl Fn()) {
+fn pass_on(mut from: TcpStream, mut to: TcpStream, closed: &AtomicBool, moved: impl Fn(&[u8])) {
     let mut buffer = vec![0; 64 << 10];
     while !closed.load(SeqCst) {
         match from.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => {
-                moved();
+                moved(&buffer[..read]);
                 if to.write_all(&buffer[..read]).is_err() {
                     break;
                 }

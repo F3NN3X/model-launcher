@@ -163,7 +163,7 @@ fn serve(mut device: TcpStream, way: &Way, closed: &Arc<AtomicBool>) -> io::Resu
     engine.set_read_timeout(Some(TICK))?;
     engine.write_all(&[head.as_bytes(), &body].concat())?;
 
-    relay::join(device, engine, closed, || {})
+    relay::join(device, engine, closed, |_, _| {})
 }
 
 type Refusal = (&'static str, &'static str);

@@ -1,6 +1,6 @@
 # Writes the manifests that winget-pkgs asks for, for an installer that is
 # published as a release:
-#   installer\winget.ps1 -Version 0.4.0 -Installer path\to\setup.exe
+#   installer\winget.ps1 -Version 0.5.0 -Installer path\to\setup.exe
 # Then look them over and hand them in with `wingetcreate submit target\winget`.
 param(
     [Parameter(Mandatory)] [string] $Version,

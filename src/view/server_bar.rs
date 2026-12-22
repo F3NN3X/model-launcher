@@ -241,11 +241,15 @@ impl Launcher {
                 .into_any_element();
         };
         let stopping = *status == Status::Stopping;
+        // It has other settings only for now.
+        let is_tuned = self.is_tuned(&running.model.id);
         // The engine's own, as several can run behind the address for apps.
         let url = running.url();
         actions
             .when(
-                matches!(status, Status::Ready | Status::Asleep) && running.remote.is_none(),
+                matches!(status, Status::Ready | Status::Asleep)
+                    && running.remote.is_none()
+                    && !running.model.embeds,
                 |el| {
                     el.child(
                         Button::new("open-page")
@@ -255,20 +259,23 @@ impl Launcher {
                     )
                 },
             )
-            .when(!stopping && !running.same_server(selected), |el| {
-                el.child(
-                    Button::new("restart")
-                        .label(if running.preset == selected.preset {
-                            "Restart to apply".to_string()
-                        } else {
-                            format!("Switch to {}", selected.preset)
-                        })
-                        .primary()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_or_ask(window, cx);
-                        })),
-                )
-            })
+            .when(
+                !stopping && !is_tuned && !running.same_server(selected),
+                |el| {
+                    el.child(
+                        Button::new("restart")
+                            .label(if running.preset == selected.preset {
+                                "Restart to apply".to_string()
+                            } else {
+                                format!("Switch to {}", selected.preset)
+                            })
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_or_ask(window, cx);
+                            })),
+                    )
+                },
+            )
             .child(
                 Button::new("stop")
                     .label("Stop")

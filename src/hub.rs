@@ -23,7 +23,7 @@ use ureq::{
 
 mod filter;
 
-pub use filter::{Filter, Hardware, Pick, Sort};
+pub use filter::{Ability, Filter, Hardware, Pick, Sort};
 
 use crate::{
     engine::Engine,
@@ -186,6 +186,21 @@ impl Repo {
         says_so(&self.id) || self.tags.iter().any(|t| !t.contains(':') && says_so(t))
     }
 
+    /// Whether it makes text searchable. The tag for that is also used for
+    /// speech, pictures and models that chat.
+    fn embeds(&self) -> bool {
+        const NAMES: [&str; 6] = ["embed", "bge-", "gte-", "e5-", "minilm", "sentence"];
+        let id = self.id.to_lowercase();
+        let others = [
+            "automatic-speech-recognition",
+            "text-to-speech",
+            "text-generation",
+        ];
+        !self.has_tag(&others)
+            && (self.has_tag(&["sentence-similarity", "sentence-transformers"])
+                || NAMES.iter().any(|name| id.contains(name)))
+    }
+
     fn has_tag(&self, tags: &[&str]) -> bool {
         self.tags.iter().any(|tag| tags.contains(&tag.as_str()))
     }
@@ -201,10 +216,12 @@ impl Repo {
 }
 
 /// The models for `engine`, in the order `sort` asks for. There are far too many
-/// `.gguf` ones to load, so those are the first ones whose names hold `text`.
-pub fn list(engine: Engine, sort: Sort, text: &str) -> Result<Vec<Repo>> {
+/// `.gguf` ones to load, so those are the first ones whose names hold `text`,
+/// and only those that chat, or with `embeds` that make text searchable.
+pub fn list(engine: Engine, sort: Sort, embeds: bool, text: &str) -> Result<Vec<Repo>> {
     let is_huge = engine == Engine::LlamaCpp;
     let kind = match engine {
+        Engine::LlamaCpp if embeds => "gguf,feature-extraction",
         // Leaves out those for pictures and the like.
         Engine::LlamaCpp => "gguf,conversational",
         _ => engine.extension(),
@@ -236,6 +253,9 @@ pub fn list(engine: Engine, sort: Sort, text: &str) -> Result<Vec<Repo>> {
         answer = call(|| AGENT.get(&next)).context("ask Hugging Face")?;
     }
     repos.retain(|repo| repo.suits(engine));
+    if embeds {
+        repos.retain(Repo::embeds);
+    }
     if sort == Sort::DownloadsAllTime {
         repos.sort_by_key(|repo| Reverse(repo.downloads_all_time));
     }

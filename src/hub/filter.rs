@@ -93,6 +93,8 @@ pub enum Ability {
     Coding,
     Reasoning,
     Experts,
+    /// Makes text searchable, and does not chat.
+    Embeds,
 }
 
 impl Pick for Ability {
@@ -102,6 +104,7 @@ impl Pick for Ability {
         Self::Coding,
         Self::Reasoning,
         Self::Experts,
+        Self::Embeds,
     ];
 
     fn label(self) -> &'static str {
@@ -111,6 +114,7 @@ impl Pick for Ability {
             Self::Coding => "Coding",
             Self::Reasoning => "Reasoning",
             Self::Experts => "Mixture of experts",
+            Self::Embeds => "Makes code searchable",
         }
     }
 }
@@ -128,6 +132,7 @@ impl Ability {
             Self::Coding => &["coding", "code", "agentic-coding"],
             Self::Reasoning => &["reasoning", "thinking"],
             Self::Experts => &["moe", "mixture-of-experts"],
+            Self::Embeds => &["feature-extraction", "sentence-similarity"],
         }
     }
 }
@@ -271,6 +276,15 @@ mod tests {
             repo("a/Qwen4", "", &[base]),
         ];
         assert_eq!(kinds.map(|r| r.is_uncensored()), [true, true, false]);
+    }
+
+    #[test]
+    fn models_for_searches_are_told_from_those_for_speech() {
+        let tag = "feature-extraction";
+        assert!(repo("a/bge-small-en-gguf", "", &[tag]).embeds());
+        assert!(repo("a/Laya-GGUF", "", &[tag, "sentence-similarity"]).embeds());
+        assert!(!repo("a/Audio8-TTS", "", &[tag]).embeds());
+        assert!(!repo("a/embedded-chat", "", &[tag, "text-generation"]).embeds());
     }
 
     #[test]

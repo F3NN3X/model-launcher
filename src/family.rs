@@ -114,6 +114,10 @@ const USUAL_GGUF_CONTEXT: u32 = 131_072;
 /// too small or not known.
 const MODEST_CONTEXT: u32 = 32_768;
 
+/// The longest text that is made searchable in one piece. Editors send far
+/// shorter ones.
+const LONGEST_PIECE: u32 = 8_192;
+
 /// The one mixture of experts that cannot keep some of them in RAM.
 const ALL_ON_CARD: &str = "qwen35moe";
 
@@ -129,6 +133,12 @@ pub struct Traits {
     dmtp: bool,
     /// A draft model for it is in a file beside it.
     draft: bool,
+    /// The kind that a `.gguf` file says it is.
+    kind: String,
+    /// It turns text into numbers for a search, and does not chat.
+    embeds: bool,
+    /// A LoRA adapter, which only goes with a model.
+    adapter: bool,
     /// Bytes of the experts; 0 for a dense model.
     experts: u64,
     /// Bytes of everything but the image reader, which waits in RAM.
@@ -148,6 +158,9 @@ impl Default for Traits {
             mtp: true,
             dmtp: false,
             draft: false,
+            kind: String::new(),
+            embeds: false,
+            adapter: false,
             experts: 18_119_557_120,
             weights: 34_384_266_047,
             kv_bytes: 0,
@@ -192,6 +205,20 @@ impl Traits {
 
     pub fn can_see(&self) -> bool {
         self.vision
+    }
+
+    /// Whether it only makes text searchable, such as code for an editor.
+    pub fn embeds(&self) -> bool {
+        self.embeds
+    }
+
+    pub fn is_adapter(&self) -> bool {
+        self.adapter
+    }
+
+    /// Whether the adapter `self` was made for models such as `model`.
+    pub fn adapts(&self, model: &Self) -> bool {
+        self.adapter && self.kind == model.kind
     }
 
     pub fn has_experts(&self) -> bool {
@@ -307,6 +334,9 @@ impl Traits {
     /// The longest usual context, and the best KV cache that fits with it.
     fn best_memory(&self, pc: Option<Pc>) -> (ContextSize, Kv) {
         let best = self.kvs()[0];
+        if self.embeds {
+            return (ContextSize(self.context.min(LONGEST_PIECE)), best);
+        }
         if self.arch == GGUF {
             return (self.gguf_context(best, pc), best);
         }
@@ -431,6 +461,9 @@ fn read(path: &Path, len: u64) -> Option<Traits> {
         mtp: size_of("mtp/") > 0,
         dmtp: size_of("dmtp") > 0,
         draft: false,
+        kind: String::new(),
+        embeds: false,
+        adapter: false,
         experts: sections
             .iter()
             .find(|(name, ..)| name == "experts")
@@ -451,6 +484,9 @@ fn read_gguf(path: &Path, len: u64) -> Option<Traits> {
         mtp: facts.has_mtp,
         dmtp: false,
         draft: false,
+        kind: facts.arch,
+        embeds: facts.embeds,
+        adapter: facts.is_adapter,
         experts: if facts.has_experts { len } else { 0 },
         weights: len,
         kv_bytes: facts.kv_bytes,
@@ -638,6 +674,27 @@ mod tests {
         assert_eq!(small.settled(&was).vision, Vision::Off);
         let sees = small.with_vision(true);
         assert_eq!(sees.settled(&was).vision, Vision::Dynamic);
+    }
+
+    #[test]
+    fn a_model_for_searches_only_takes_short_texts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        let read = |bytes| {
+            fs::write(&path, bytes).unwrap();
+            traits(&path).unwrap()
+        };
+        let context = |length| [("pooling_type", 3), ("context_length", length)];
+        let of = |length| {
+            let found = read(gguf::tests::file("qwen3", &context(length)));
+            assert!(found.embeds());
+            found.best(&Preset::default(), None).context.0
+        };
+        assert_eq!((of(40_960), of(512)), (8_192, 512));
+        let chat = read(gguf::tests::file("qwen3", &[("context_length", 9_000)]));
+        let adapter = read(gguf::tests::adapter("qwen3"));
+        assert!(adapter.adapts(&chat) && !chat.adapts(&chat));
+        assert!(!read(gguf::tests::adapter("llama")).adapts(&chat));
     }
 
     #[test]

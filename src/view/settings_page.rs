@@ -39,9 +39,24 @@ impl Launcher {
                 .w(px(140.))
                 .child(NumberInput::new(&f.port).accessibility_label("Port")),
         );
+        let awake = ui::row(
+            "Keep the PC awake while a model answers",
+            Some("Up to five minutes longer. The screen may still go off".into()),
+            Switch::new("keep-awake")
+                .accessibility_label("Keep the PC awake while a model answers")
+                .checked(self.config.keep_awake)
+                .on_change(cx.listener(|this, on: &bool, _, cx| {
+                    let config = Config {
+                        keep_awake: *on,
+                        ..this.config.clone()
+                    };
+                    this.set_config(config, cx);
+                })),
+        );
         let server = ui::card(
             std::iter::once(port)
                 .chain(self.on_demand_rows(cx))
+                .chain([awake])
                 .chain(self.sharing_rows(cx)),
         );
         let list = |state: &Entity<Options>, label: &'static str| {

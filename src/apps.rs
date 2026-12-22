@@ -34,6 +34,8 @@ pub struct LocalModel {
     pub port: u16,
     pub context: u32,
     pub vision: bool,
+    /// It only makes text searchable, which few apps have a use for.
+    pub embeds: bool,
 }
 
 impl LocalModel {
@@ -171,6 +173,10 @@ impl App {
     /// that is too many.
     fn changes(self, models: &[LocalModel]) -> Result<Vec<(PathBuf, Option<String>)>> {
         let path = self.path();
+        let chats: Vec<LocalModel> = models.iter().filter(|m| !m.embeds).cloned().collect();
+        if self != Self::Continue && chats.is_empty() {
+            return Ok(Vec::new());
+        }
         if self == Self::Continue {
             return continue_changes(&path, models);
         }
@@ -179,7 +185,7 @@ impl App {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{}".into(),
             text => text.with_context(read)?,
         };
-        let updated = self.updated(&text, models).with_context(read)?;
+        let updated = self.updated(&text, &chats).with_context(read)?;
         Ok(updated
             .into_iter()
             .map(|text| (path.clone(), Some(text)))
@@ -378,6 +384,19 @@ impl App {
                     "supportsVision": model.vision,
                 })
             }
+            Self::Continue if model.embeds => json!({
+                "name": format!("Local: {id}"),
+                "version": "1.0.0",
+                "schema": "v1",
+                "models": [{
+                    "name": format!("Local: {id}"),
+                    "provider": "openai",
+                    "model": id,
+                    "apiBase": model.v1(),
+                    "apiKey": KEY,
+                    "roles": ["embed"],
+                }],
+            }),
             Self::Continue => {
                 let mut abilities = vec!["tool_use"];
                 abilities.extend(model.vision.then_some("image_input"));
@@ -517,6 +536,7 @@ mod tests {
             port: 8081,
             context: 262_144,
             vision: true,
+            embeds: false,
         }
     }
 
@@ -556,6 +576,7 @@ mod tests {
                 port: 9000,
                 context: 160_000,
                 vision: false,
+                embeds: false,
             };
             let second = app
                 .updated(&first, std::slice::from_ref(&changed))
@@ -665,5 +686,12 @@ mod tests {
         fs::remove_file(&one[1].0).unwrap();
         assert!(changes(&[model()]).is_empty());
         assert_eq!(changes(&[model(), model()]).len(), 1);
+        let search = LocalModel {
+            embeds: true,
+            ..model()
+        };
+        let both = changes(&[model(), search]);
+        let text = parse(both[0].1.as_ref().unwrap());
+        assert_eq!(text["models"][0]["roles"], json!(["embed"]));
     }
 }

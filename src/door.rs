@@ -7,7 +7,7 @@ use std::{
     io::{self, Write as _},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     thread::{self, JoinHandle},
@@ -18,9 +18,10 @@ use async_channel::Sender;
 use serde_json::json;
 
 use crate::{
-    relay::{self, Counted, PATIENCE, TICK},
+    relay::{self, Counted, PATIENCE, Side, TICK},
     remote::{self, Remote},
     request,
+    watch::{Entry, Watch},
 };
 
 /// Loading a very large model from a slow disk.
@@ -72,7 +73,7 @@ impl Line {
 
 /// The first one also gets what names no model that is known.
 #[derive(Default)]
-struct State(Mutex<Vec<Line>>);
+struct State(Mutex<Vec<Line>>, OnceLock<Arc<Watch>>);
 
 impl State {
     /// A panic elsewhere leaves nothing half done in it.
@@ -95,6 +96,12 @@ impl State {
             [only] => !matches!(only.route.to, To::Port(_)),
             lines => !lines.is_empty(),
         }
+    }
+
+    /// Look at a request, if the user wants that.
+    fn watched(&self, path: &str) -> Option<Arc<Entry>> {
+        let watch = self.1.get().filter(|watch| watch.is_on())?;
+        Some(Arc::new(watch.begin(path)))
     }
 
     fn id_for(&self, name: Option<&str>) -> String {
@@ -182,6 +189,11 @@ impl Door {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Tell `watch` of the requests while it is on.
+    pub fn show_to(&self, watch: &Arc<Watch>) {
+        let _ = self.state.1.set(watch.clone());
     }
 
     /// The models from now on, the one for all other names first.
@@ -334,13 +346,27 @@ fn serve(
     };
     let asks = asks(&head);
     let is_work = asks == Asks::Work;
-    let is_routed = state.is_routed();
+    let path = head.split([' ', '?']).nth(1).unwrap_or_default();
+    let entry = if matches!(asks, Asks::Work | Asks::Foreign) {
+        state.watched(path)
+    } else {
+        None
+    };
+    let refuse = |client: &mut TcpStream, status: &str, why: &str| {
+        // Before the app hears of it, so that it is there when it does.
+        if let Some(entry) = &entry {
+            entry.refused(status, why);
+        }
+        relay::refuse(client, status, why);
+    };
+    // One that is watched also has to be the only one on its connection.
+    let is_routed = state.is_routed() || entry.is_some();
     let mut named = None;
     if is_routed && is_work {
         body = match request::read_body(&mut client, &head, body, closed)? {
             Ok(body) => body,
             Err(why) => {
-                relay::refuse(&mut client, "400 Bad Request", why);
+                refuse(&mut client, "400 Bad Request", why);
                 return Ok(());
             }
         };
@@ -348,6 +374,10 @@ fn serve(
     }
     let id = state.id_for(named.as_ref().map(|(name, _)| name.as_str()));
     let to = || state.on(&id, |line| line.route.to.clone());
+    if let Some(entry) = &entry {
+        let asked = named.as_ref().map(|(name, _)| name.clone());
+        entry.is_for(asked, &id, body.len());
+    }
 
     if asks == Asks::Models && (is_routed || to() == Some(To::Nowhere)) {
         relay::answer(&mut client, "200 OK", &state.models());
@@ -357,7 +387,7 @@ fn serve(
         match asks {
             Asks::Foreign => {
                 let why = "Only apps on this computer can start the model";
-                relay::refuse(&mut client, "403 Forbidden", why);
+                refuse(&mut client, "403 Forbidden", why);
                 return Ok(());
             }
             Asks::Other | Asks::Models => {
@@ -367,7 +397,7 @@ fn serve(
             }
             Asks::Work => {
                 if let Err(why) = wait_for_engine(&client, state, &id, closed, wakes) {
-                    relay::refuse(&mut client, "503 Service Unavailable", &why);
+                    refuse(&mut client, "503 Service Unavailable", &why);
                     return Ok(());
                 }
             }
@@ -375,8 +405,8 @@ fn serve(
     }
 
     // With several, each request has a connection of its own.
-    let _busy =
-        (is_work && state.is_routed()).then(|| Count::new(state, &id, |line| &mut line.busy));
+    let has_own = state.is_routed() || entry.is_some();
+    let _busy = (is_work && has_own).then(|| Count::new(state, &id, |line| &mut line.busy));
     let length = is_work.then_some(body.len());
     let (engine, head) = match to() {
         Some(To::Port(port)) => {
@@ -394,13 +424,13 @@ fn serve(
             if is_foreign(&head) || !path.starts_with("/v1/") {
                 // Its key is for the user's apps, not for any web page.
                 let why = "Only apps on this computer can use the model, at /v1/";
-                relay::refuse(&mut client, "403 Forbidden", why);
+                refuse(&mut client, "403 Forbidden", why);
                 return Ok(());
             }
             if !is_routed {
                 // Switched to just now, so the request was not looked into.
                 let why = "The model was just switched. Try again";
-                relay::refuse(&mut client, "503 Service Unavailable", why);
+                refuse(&mut client, "503 Service Unavailable", why);
                 return Ok(());
             }
             if let Some((_, place)) = named {
@@ -425,7 +455,7 @@ fn serve(
         _ => (Err(io::ErrorKind::NotConnected.into()), String::new()),
     };
     let Ok(mut engine) = engine else {
-        relay::refuse(&mut client, "502 Bad Gateway", "The server does not answer");
+        refuse(&mut client, "502 Bad Gateway", "The server does not answer");
         return Ok(());
     };
     engine.set_read_timeout(Some(TICK))?;
@@ -434,12 +464,15 @@ fn serve(
     drop(body);
     let (state, id) = (state.clone(), id.clone());
     // Looking at the page or the list of models does not keep it loaded.
-    let moved = move || {
+    let moved = move |side: Side, piece: &[u8]| {
         if is_work {
             state.on(&id, |line| line.used = Instant::now());
         }
+        if let Some(entry) = entry.as_ref().filter(|_| side == Side::Engine) {
+            entry.got(piece);
+        }
     };
-    moved();
+    moved(Side::Client, &[]);
     relay::join(client, engine, closed, moved)
 }
 
@@ -631,6 +664,45 @@ mod tests {
         door.fail("asleep", "no room".into());
         assert!(waiting.join().unwrap().contains("no room"));
         assert!(!door.is_awaited("asleep"));
+    }
+
+    #[test]
+    fn requests_are_only_watched_while_that_is_on() {
+        let (wakes, _woken) = async_channel::unbounded();
+        let door = Door::open(0, wakes).unwrap();
+        let watch = Arc::<Watch>::default();
+        door.show_to(&watch);
+        let route = |to| Route {
+            id: "mine".into(),
+            context: 9,
+            to,
+            on_request: false,
+        };
+        let request = "POST /v1/x?a=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 15\r\n\r\n{\"model\":\"gpt\"}";
+        door.set(vec![route(To::Port(echo()))]);
+        ask(door.port(), request);
+        assert!(watch.all().is_empty());
+
+        watch.set(true);
+        door.set(vec![route(To::Port(echo()))]);
+        let got = ask(door.port(), request);
+        assert!(got.contains("connection: close"), "{got}");
+        // The connection ends a moment after the answer has come.
+        let started = Instant::now();
+        while watch.all()[0].total.is_none() && started.elapsed() < PATIENCE {
+            thread::sleep(POLL);
+        }
+        let seen = watch.all().remove(0);
+        assert_eq!((seen.path.as_str(), seen.sent), ("/v1/x", 15));
+        assert_eq!(
+            (seen.asked.as_deref(), seen.model.as_str()),
+            (Some("gpt"), "mine")
+        );
+        assert_eq!((seen.status, seen.is_bad()), (Some(200), false));
+
+        door.set(vec![route(To::Nowhere)]);
+        ask(door.port(), &request.replace("localhost", "evil.test"));
+        assert_eq!(watch.all()[0].status, Some(403));
     }
 
     #[test]

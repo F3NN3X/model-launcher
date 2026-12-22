@@ -53,8 +53,11 @@ impl Launch {
             .as_ref()
             .map_or_else(|| preset.clone(), |traits| traits.settled(preset));
         let mut args = match preset.engine {
-            Engine::Basalt => basalt_args(config, preset, &traits.unwrap_or_default()),
+            Engine::Basalt => basalt_args(config, preset, &traits.clone().unwrap_or_default()),
             Engine::Ninfer | Engine::NinferAll => ninfer_args(config, preset),
+            Engine::LlamaCpp if traits.as_ref().is_some_and(Traits::embeds) => {
+                embedding_args(config, preset)
+            }
             Engine::LlamaCpp => llama_args(config, preset),
             Engine::Other => Vec::new(),
         };
@@ -82,6 +85,7 @@ impl Launch {
                 port: config.port,
                 context: preset.context.0,
                 vision: preset.has_vision(),
+                embeds: traits.as_ref().is_some_and(Traits::embeds),
             },
             remote,
         }
@@ -317,6 +321,10 @@ fn llama_args(config: &Config, preset: &Preset) -> Vec<String> {
             args = args.pair("--spec-type", "draft-mtp");
         }
     }
+    if !preset.lora.is_empty() {
+        let lora = config.model_path(preset.engine, &preset.lora);
+        args = args.pair("--lora", lora.to_string_lossy());
+    }
     for (name, value) in preset.sampling.iter().flat_map(Sampling::values) {
         args = args.pair(&format!("--{name}"), value);
     }
@@ -330,6 +338,23 @@ fn llama_args(config: &Config, preset: &Preset) -> Vec<String> {
         args = args.pair("--mmproj", projector.to_string_lossy());
     }
     args.0
+}
+
+/// For a model that makes text searchable. Many of these read a text in one go,
+/// so as much of it as fits in the context has to be one batch.
+fn embedding_args(config: &Config, preset: &Preset) -> Vec<String> {
+    let model = config.model_path(preset.engine, &preset.model);
+    Args(vec!["--model".into(), model.to_string_lossy().into()])
+        .flag("--embedding")
+        .pair("--alias", config.id_of(preset))
+        .pair("--ctx-size", preset.context.0)
+        .pair("--batch-size", preset.context.0)
+        .pair("--ubatch-size", preset.context.0)
+        .pair("--parallel", preset.parallel)
+        .flag("--kv-unified")
+        .pair("--host", HOST)
+        .pair("--port", config.port)
+        .0
 }
 
 /// Also under the names it has on Hugging Face, such as "Qwen3.8-27B".
@@ -349,6 +374,12 @@ pub fn problem(config: &Config, preset: &Preset, own_ports: &[u16]) -> Option<St
         return Some(why);
     }
     let launch = Launch::new(config, preset);
+    if launch.model.embeds && config.is_shared(preset) {
+        return Some(
+            "This model does not chat. Give the preset a model id of its own under More settings."
+                .into(),
+        );
+    }
     let taken = |port: u16| {
         if own_ports.contains(&port) {
             return None;
@@ -387,6 +418,13 @@ pub fn problem(config: &Config, preset: &Preset, own_ports: &[u16]) -> Option<St
         return Some(format!(
             "The model needs {}, which was not found.",
             missing.display()
+        ));
+    }
+    let lora = config.model_path(engine, &preset.lora);
+    if engine == Engine::LlamaCpp && !preset.lora.is_empty() && !lora.is_file() {
+        return Some(format!(
+            "The LoRA adapter {} was not found. Choose another under More settings.",
+            preset.lora
         ));
     }
     if packs::needs_table(engine, &preset.model)
@@ -629,6 +667,49 @@ mod tests {
         fs::remove_file(own.join("dflash-Mini-Q8_0.gguf")).unwrap();
         fs::write(own.join("mtp-Mini-Q8_0.gguf"), "").unwrap();
         assert!(line().contains("mtp-Mini-Q8_0.gguf --spec-type draft-mtp"));
+    }
+
+    #[test]
+    fn llama_cpp_makes_text_searchable_or_uses_an_adapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            models_folder: Some(dir.path().into()),
+            llama_dir: dir.path().into(),
+            port: 1,
+            ..config()
+        };
+        let own = config.models_dir(Engine::LlamaCpp);
+        fs::create_dir_all(&own).unwrap();
+        fs::write(dir.path().join("llama-server.exe"), "").unwrap();
+        let write = |name: &str, bytes| fs::write(own.join(name), bytes).unwrap();
+        write(
+            "e.gguf",
+            gguf::tests::file("bert", &[("pooling_type", 1), ("context_length", 512)]),
+        );
+        write("m.gguf", gguf::tests::file("qwen35", &[]));
+        let preset = |model: &str| Preset::default().with_model(Engine::LlamaCpp, model.into());
+        let launch = Launch::new(&config, &preset("e.gguf"));
+        assert!(launch.model.embeds);
+        let why = problem(&config, &preset("e.gguf"), &[1]).unwrap();
+        assert!(why.contains("does not chat"), "{why}");
+        let line = launch.args.join(" ");
+        assert!(
+            line.contains("--embedding") && line.contains("--ubatch-size 512"),
+            "{line}"
+        );
+
+        let with_lora = Preset {
+            lora: "style.gguf".into(),
+            ..preset("m.gguf")
+        };
+        let why = problem(&config, &with_lora, &[1]).unwrap();
+        assert!(why.contains("style.gguf"), "{why}");
+        write("style.gguf", gguf::tests::adapter("qwen35"));
+        assert_eq!(problem(&config, &with_lora, &[1]), None);
+        let launch = Launch::new(&config, &with_lora);
+        assert!(launch.args.join(" ").contains("--lora") && !launch.model.embeds);
+        let other = with_lora.with_model(Engine::LlamaCpp, "e.gguf".into());
+        assert_eq!(other.lora, "");
     }
 
     #[test]

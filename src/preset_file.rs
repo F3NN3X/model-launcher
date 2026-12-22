@@ -13,7 +13,7 @@ struct File {
     presets: Vec<Preset>,
 }
 
-/// Without the speeds, which only say something about this computer.
+/// Without what the tests found, which only says something about this computer.
 pub fn write(presets: &[Preset]) -> Result<String> {
     let presets = presets.iter().map(without_speed).collect();
     Ok(toml::to_string_pretty(&File { presets })?)
@@ -44,6 +44,7 @@ pub fn read(text: &str) -> Result<Vec<Preset>> {
 fn without_speed(preset: &Preset) -> Preset {
     Preset {
         speed: None,
+        skills: None,
         ..preset.clone()
     }
 }

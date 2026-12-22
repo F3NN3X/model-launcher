@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     engine::Engine,
-    hub::{self, Filter, Hardware, Pick, Repo, Sort},
+    hub::{self, Ability, Filter, Hardware, Pick, Repo, Sort},
     jobs::{SPARE_BYTES, State, Work, gib},
     packs, system,
     transfer::Wanted,
@@ -56,7 +56,7 @@ pub(super) struct Hub {
     hardware_field: Entity<Options>,
     pub sizes: Sizes,
     /// What the results are for, to not ask the same again.
-    asked: Option<(Engine, Sort, String)>,
+    asked: Option<(Engine, Sort, bool, String)>,
     pub repos: Answer<Vec<Repo>>,
     /// How many of them to show.
     pub rows: usize,
@@ -191,7 +191,8 @@ impl Launcher {
             Engine::LlamaCpp => self.hub.text.read(cx).value().trim().to_string(),
             _ => String::new(),
         };
-        let asked = Some((engine, sort, text.clone()));
+        let embeds = engine == Engine::LlamaCpp && self.hub.filter.ability == Ability::Embeds;
+        let asked = Some((engine, sort, embeds, text.clone()));
         if self.hub.asked == asked && !matches!(self.hub.repos, Answer::Failed(_)) {
             return;
         }
@@ -205,7 +206,7 @@ impl Launcher {
                 cx.background_executor().timer(TYPING).await;
             }
             let found = cx
-                .background_spawn(async move { hub::list(engine, sort, &text) })
+                .background_spawn(async move { hub::list(engine, sort, embeds, &text) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.hub.repos = answer(found);
@@ -369,7 +370,7 @@ impl Launcher {
                     .child(field(&self.hub.hardware_field, "Hardware", 180.))
                     .when(has_more, |el| {
                         el.child(field(&self.hub.kind_field, "Kind", 145.))
-                            .child(field(&self.hub.ability_field, "Ability", 160.))
+                            .child(field(&self.hub.ability_field, "Ability", 195.))
                             .child(field(&self.hub.added_field, "Added", 150.))
                     })
                     .children((!is_filtered).then(|| {

@@ -46,6 +46,9 @@ fit your card, and starts the first one. *Settings* opens it again. You can also
 it by hand: install an engine on the *Engines* page or set the folder of your own
 copy there, get a model on the *Models* page and choose it in a preset.
 
+*Help*, under *Settings*, explains every part of the app, can be searched, and leads to the
+settings it is about.
+
 - **Presets** hold a model and its settings, such as context, KV cache, drafting
   and vision. The settings shown depend on the model's engine, and those that few
   need are under *More settings*. Changes are saved as you make them and used at
@@ -68,18 +71,35 @@ copy there, get a model on the *Models* page and choose it in a preset.
   by force after 30 seconds, or at once while it still loads.
 - **After a crash** a server that had been working is started again, once. If it
   ends again within ten minutes, it stays off and the bar says why.
-- **Test speed** on a preset has the model read a long prompt and write a long
-  answer. The result is kept with the preset, and shown beside those of the
+- **Speed**, under *Tests* on a preset, has the model read a long prompt and write a long
+  answer, up to five times, and takes the middle. The result is kept with the preset, and shown beside those of the
   others. The test is the same for all, so the numbers can be compared. It needs a
   context of 16,384 tokens or more.
+- **Coding** gives the model ten small tasks of the kinds that coding tools
+  do all the time: calling tools, writing JSON, editing a file and finding a fact in
+  a long prompt. It shows how many went well and what went wrong. A model that writes
+  fast can still fail here, and is then likely to fail in OpenCode or Claude Code too. It does not
+  say how clever a model is.
+- **Fastest settings** tries the drafters, KV caches and a longer and a
+  shorter context, with a start and a speed test for each, and shows what each came
+  to. Speeds differ from start to start, so those within 12% count as the same, and the
+  one with the longest context is marked. Nothing changes until you press *Use*, and the server then goes back to what ran
+  before. It takes some minutes.
 - **Unload when idle** (Basalt) frees the video memory after a while without
   requests. The next request waits while the model loads again.
 - **The bar below** shows the speed while a model answers, the video memory of
   the first NVIDIA card and the free RAM. You get a warning when less than 3 GiB
   of RAM is free.
 
+- **The PC stays awake** while a model answers, so a long run of an agent does not
+  end in sleep. *Settings* has a switch for it.
 - **Activity** has the server's log, and adds up requests, tokens and speed per day and preset. Only numbers are
   kept, on this computer, not what was asked or answered.
+
+- **Requests**, a tab there, shows why an app is slow or fails. While *Watch requests*
+  is on, it lists the last 50 with their size, tokens, time and error. Nothing of it
+  is saved, and it is off again when you close the app. An error may quote a part of
+  what was asked.
 
 Closing the window leaves the app and its server running in the tray. Its menu
 starts, stops and switches presets, and is where you quit. If the app crashes,
@@ -106,6 +126,17 @@ beside them instead.
   each with a button to stop it.
 - They share the memory of the card. *Start server* asks first when the others leave
   too little.
+
+## Searching code
+
+Some apps find code by its meaning, with a small model that turns text into numbers
+(an embedding model). llama.cpp runs those too. In *Get models*, choose llama.cpp,
+*More filters* and *Makes code searchable*, for example Qwen3 Embedding 0.6B.
+
+- Its preset gets a *Model id* of its own, `local-embed`, so it runs beside the model
+  you chat with. The app sees from the file what kind of model it is.
+- Continue is set up to use it. Other apps ask for `local-embed` at
+  `/v1/embeddings`. The apps that only chat are not told of it.
 
 ## Servers you already have
 
@@ -193,6 +224,9 @@ makes one with the defaults of the model's engine.
   beside the model it was made for, with the same name otherwise, and choose
   *Drafting* under *More settings*. An MTP file took Qwen3.5 4B from 270 to 415
   tokens/s here. Some are made for one version of llama.cpp only.
+- A **LoRA adapter** changes a `.gguf` model as someone trained it to. Put the `.gguf`
+  file of one in llama.cpp's models folder and choose it under *More settings*, which
+  lists those made for the same kind of model.
 - *Sampling* and *Chat template* under *More settings* take what the makers advise from
   the model's page, or the page of the model it was made from. Sampling is used where
   an app does not say.
@@ -253,7 +287,7 @@ up to date in the apps switched on there, at every start or with *Update now*:
 | pi | `~/.pi/agent/models.json` | `providers.local` |
 | Zed | `%APPDATA%\Zed\settings.json` | `language_models.openai_compatible.local` |
 | VS Code | `%APPDATA%\Code\User\chatLanguageModels.json` | the provider named `local` |
-| Continue | `~/.continue/models/model-launcher*.yaml` | a file for each model |
+| Continue | `~/.continue/models/model-launcher*.yaml` | a file for each model, also for searching code |
 | Cline | `~/.cline/data/settings/models.json` | `providers.local` |
 
 All are switched on at first, so **the first start edits the files of those
@@ -296,10 +330,10 @@ cargo build --release     # target\release\model-launcher.exe
 cargo test
 ```
 
-A tag such as `v0.4.0`, with the same version in `Cargo.toml`, has GitHub test,
+A tag such as `v0.5.0`, with the same version in `Cargo.toml`, has GitHub test,
 build and publish the installer. To build that yourself, use
 [Inno Setup](https://jrsoftware.org/isinfo.php):
-`iscc /DVersion=0.4.0 installer\setup.iss`.
+`iscc /DVersion=0.5.0 installer\setup.iss`.
 
 GitHub also signs the app and its installer once
 [SignPath](https://signpath.org), which is free for open source, has accepted the
@@ -343,9 +377,12 @@ runs beside a normal copy.
 | `src/process.rs` | Runs it in a job object, reads its output, stops it |
 | `src/server.rs` | The server's status, speed, log and lifecycle |
 | `src/bench.rs` | The speed test |
+| `src/trial.rs` | The test for coding |
+| `src/tune.rs` | Which settings to try, and which are the fastest |
 | `src/gate.rs` | Lets other devices in, with the key |
 | `src/door.rs` | Stands at the server's address: picks the model, starts it on request |
 | `src/request.rs` | Reads and changes the model in a request |
+| `src/watch.rs` | What the last requests were like |
 | `src/remote.rs` | Servers that this app does not run |
 | `src/relay.rs` | Passes requests on, for both of these |
 | `src/usage.rs` | Counts requests and tokens per day and preset |
@@ -358,6 +395,8 @@ runs beside a normal copy.
 | `src/tray.rs`, `src/instance.rs`, `src/startup.rs` | Tray, single copy, autostart |
 | `src/monitor.rs`, `src/system.rs` | Memory in use, and who holds a port |
 | `src/view.rs`, `src/view/` | The window |
+| `src/help.rs` | The texts of the Help page |
+| `src/glyphs.rs` | The icons that ship with the app |
 | `src/ui.rs` | Colours, type scale and the card and row building blocks |
 
 ## License

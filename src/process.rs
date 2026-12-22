@@ -226,6 +226,7 @@ mod tests {
                 port: 0,
                 context: 0,
                 vision: false,
+                embeds: false,
             },
             remote: None,
         }

@@ -16,6 +16,7 @@ use windows_sys::Win32::{
     Networking::WinSock::AF_INET,
     Storage::FileSystem::GetDiskFreeSpaceExW,
     System::{
+        Power::{ES_SYSTEM_REQUIRED, SetThreadExecutionState},
         SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
@@ -27,6 +28,22 @@ pub fn local_date() -> (i64, i64, i64) {
     // SAFETY: it only fills the struct.
     unsafe { GetLocalTime(&mut now) };
     (now.wYear.into(), now.wMonth.into(), now.wDay.into())
+}
+
+/// The time where the user is, as "14:03:22".
+pub fn local_time() -> String {
+    let mut now = Default::default();
+    // SAFETY: it only fills the struct.
+    unsafe { GetLocalTime(&mut now) };
+    format!("{:02}:{:02}:{:02}", now.wHour, now.wMinute, now.wSecond)
+}
+
+/// Keep Windows from going to sleep by itself as if the user had just done
+/// something. It lasts as long as that would, so it is called again and again.
+/// The screen may still go off.
+pub fn stay_awake() {
+    // SAFETY: it takes a plain number.
+    unsafe { SetThreadExecutionState(ES_SYSTEM_REQUIRED) };
 }
 
 /// Physical memory not in use, in GiB.

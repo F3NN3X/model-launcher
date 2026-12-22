@@ -54,6 +54,7 @@ impl Launcher {
         let ready = running.iter().filter(|(server, _)| {
             matches!(server.read(cx).status(), Status::Ready | Status::Asleep)
         });
+        let ready = ready.filter(|(_, launch)| !launch.model.embeds);
         let (_, launch) = ready.max_by_key(|(server, _)| server.entity_id() == shown)?;
         Some(launch.model.clone())
     }

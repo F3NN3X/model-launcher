@@ -10,7 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, Context, Div, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window, div, px,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 
 use super::{Launcher, form::Options};
@@ -83,6 +83,7 @@ impl Launcher {
             )
         });
         let is_remote = p.engine == Engine::Other;
+        let embeds = f.traits.embeds() && p.engine == Engine::LlamaCpp;
         let model = [
             ui::row(
                 "Preset name",
@@ -206,14 +207,20 @@ impl Launcher {
             .gap(px(24.))
             .child(header)
             .child(model)
-            .child(ui::card([context, vision]))
-            .child(self.speed_section(cx));
+            .map(|page| match embeds {
+                true => page.child(ui::card(self.embedding_rows())),
+                false => page
+                    .child(ui::card([context, vision]))
+                    .child(self.tests_section(cx)),
+            });
         let is_open = self.open_parts.contains("preset");
         let more = ui::fold(
             "preset",
             "More settings",
             if is_remote {
                 "Model id"
+            } else if embeds {
+                "Requests at once, model id"
             } else {
                 "Memory, drafting, requests at once, model id"
             },
@@ -241,8 +248,24 @@ impl Launcher {
         if is_remote {
             return page.child(ui::card([own_id])).into_any_element();
         }
+        if embeds {
+            // The first is about drafting.
+            let [_, at_once] = requests;
+            let rows = at_once.into_iter().chain([own_id, extra]);
+            return page.child(ui::card(rows)).into_any_element();
+        }
         let advice = is_llama.then(|| self.advice_rows(cx));
+        let lora = (f.adapters.len() > 1).then(|| {
+            ui::row(
+                "LoRA adapter",
+                Some("Changes the model as someone trained it to".into()),
+                div()
+                    .w(px(WIDE))
+                    .child(Select::new(&f.lora).accessibility_label("LoRA adapter")),
+            )
+        });
         let apps = std::iter::once(own_id)
+            .chain(lora)
             .chain(advice.into_iter().flatten())
             .chain([extra]);
         page.child(ui::section(
@@ -257,6 +280,29 @@ impl Launcher {
         ))
         .child(ui::section("Advanced", None, ui::card(apps)))
         .into_any_element()
+    }
+
+    pub(super) fn embeds(&self, preset: &Preset) -> bool {
+        let traits = self.config.traits(preset);
+        traits.is_some_and(|traits| traits.embeds())
+    }
+
+    /// For a model that chats with nobody.
+    fn embedding_rows(&self) -> [AnyElement; 2] {
+        let preset = self.config.preset();
+        let id = self.config.id_of(preset);
+        [
+            fixed_row(
+                "Makes code searchable",
+                format!(
+                    "For apps that find code by its meaning. Continue is set up for it; others ask for {id} at /v1/embeddings"
+                ),
+            ),
+            fixed_row(
+                "Longest text",
+                format!("{} tokens in one piece", preset.context.0),
+            ),
+        ]
     }
 
     pub(super) fn toggle_part(&mut self, part: &'static str, cx: &mut Context<Self>) {

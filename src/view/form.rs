@@ -30,6 +30,9 @@ pub(super) struct Fields {
     pub ram_cap: Entity<InputState>,
     pub parallel: Entity<InputState>,
     pub extra_options: Entity<InputState>,
+    pub lora: Entity<Options>,
+    /// The files that it lists, after an empty one for none.
+    pub adapters: Vec<String>,
     /// The name of its own that the preset is served as.
     pub own_id: Entity<InputState>,
     /// To connect to a server elsewhere.
@@ -68,6 +71,7 @@ const IDLE_STOPS: [(IdleUnload, &str); 5] = [
     (IdleUnload(1800), "After 30 minutes"),
     (IdleUnload(3600), "After 1 hour"),
 ];
+const NO_ADAPTER: &str = "None";
 const AT_ONCE: [(AtOnce, &str); 5] = [
     (AtOnce(1), "1"),
     (AtOnce(2), "2"),
@@ -124,6 +128,8 @@ impl Fields {
                     ..p
                 })
             }),
+            lora: form.lora(),
+            adapters: vec![String::new()],
             own_id: form.text(|c, s| {
                 c.with_preset(|p| Preset {
                     own_id: s.trim().into(),
@@ -206,6 +212,23 @@ impl Form<'_, '_> {
                 let preset = this.with_pack(preset, &pack, cx);
                 this.edit(cx, |_| preset);
                 this.sync(false, window, cx);
+            },
+        );
+        self.subs.push(sub);
+        state
+    }
+
+    fn lora(&mut self) -> Entity<Options> {
+        let state = self.select(vec![NO_ADAPTER.into()]);
+        let sub = self.cx.subscribe_in(
+            &state,
+            self.window,
+            |this, state, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                let ix = state.read(cx).selected_index(cx).map(|ix| ix.row);
+                let lora = ix.and_then(|ix| this.fields.adapters.get(ix)).cloned();
+                if let Some(lora) = lora {
+                    this.edit(cx, |p| Preset { lora, ..p });
+                }
             },
         );
         self.subs.push(sub);
@@ -404,6 +427,23 @@ impl Launcher {
             relist::<Kv>(&f.kv, f, window, cx);
             relist::<Drafter>(&f.drafter, f, window, cx);
         }
+        let mut adapters = vec![String::new()];
+        adapters.extend(c.adapters(p));
+        if !adapters.contains(&p.lora) {
+            // It was deleted, which a start then says.
+            adapters.push(p.lora.clone());
+        }
+        if f.adapters != adapters {
+            let label = |file: &String| match file.as_str() {
+                "" => NO_ADAPTER.into(),
+                file => packs::name(file).to_string().into(),
+            };
+            let labels = adapters.iter().map(label).collect();
+            f.lora.update(cx, |s, cx| s.set_items(labels, window, cx));
+            f.adapters = adapters;
+        }
+        let lora = f.adapters.iter().position(|file| *file == p.lora);
+        set_index(&f.lora, lora, window, cx);
         set_text(&f.name, &p.name, force, window, cx);
         set_text(&f.extra_options, &p.extra_options, force, window, cx);
         set_text(&f.own_id, &p.own_id, force, window, cx);

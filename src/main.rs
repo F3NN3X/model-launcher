@@ -16,6 +16,8 @@ mod files;
 mod fit;
 mod gate;
 mod gguf;
+mod glyphs;
+mod help;
 mod hub;
 mod instance;
 mod jobs;
@@ -36,10 +38,13 @@ mod startup;
 mod system;
 mod transfer;
 mod tray;
+mod trial;
+mod tune;
 mod ui;
 mod updates;
 mod usage;
 mod view;
+mod watch;
 
 use gpui_kit::{App, QuitMode};
 use instance::Wish;
@@ -63,7 +68,7 @@ fn main() {
     }
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(glyphs::Glyphs)
         // It lives in the tray while the window is closed.
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {

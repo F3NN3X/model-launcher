@@ -31,6 +31,8 @@ impl Launcher {
                     "Model is missing".into()
                 } else if preset.engine == Engine::Other {
                     preset.place()
+                } else if self.embeds(preset) {
+                    "Code search".into()
                 } else {
                     format!(
                         "{} · {}",
@@ -157,7 +159,7 @@ impl Launcher {
                             "nav-activity",
                             IconName::ChartPie,
                             "Activity",
-                            matches!(self.page, Page::Log | Page::Usage),
+                            matches!(self.page, Page::Log | Page::Usage | Page::Requests),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.show(Page::Usage, cx))),
                     )
@@ -172,6 +174,15 @@ impl Launcher {
                             el.child(ui::tag("Update", ui::color::accent()))
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.show(Page::Settings, cx))),
+                    )
+                    .child(
+                        ui::nav_row(
+                            "nav-help",
+                            IconName::CircleQuestionMark,
+                            "Help",
+                            self.page == Page::Help,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_help(cx))),
                     ),
             )
             .child(

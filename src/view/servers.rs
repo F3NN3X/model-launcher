@@ -112,6 +112,20 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> bool {
         let id = self.config.id_of(preset).to_string();
+        self.leave_tuning(&id);
+        self.launch_preset(preset, true, window, cx)
+    }
+
+    /// Start `preset`, which without `is_kept` only has settings to try out: apps
+    /// are not told of them.
+    pub(super) fn launch_preset(
+        &mut self,
+        preset: &Preset,
+        is_kept: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = self.config.id_of(preset).to_string();
         let is_shared = self.config.is_shared(preset);
         let server = match is_shared {
             true => Some(self.servers.main.clone()),
@@ -154,7 +168,7 @@ impl Launcher {
             (None, _) => {}
         }
         self.on_demand.held.remove(&id);
-        if is_shared {
+        if is_shared && is_kept {
             self.set_config(
                 crate::config::Config {
                     last_run: Some(preset.name.clone()),
@@ -163,13 +177,37 @@ impl Launcher {
                 cx,
             );
         }
-        self.update_apps(self.local_models(Some(&launch), cx), window, cx);
+        if is_kept {
+            self.update_apps(self.local_models(Some(&launch), cx), window, cx);
+        }
         server.update(cx, |server, cx| match running {
             Some(_) => server.restart(launch, cx),
             None => server.start(launch, cx),
         });
         self.check_apps(cx);
         true
+    }
+
+    /// Start what ran on `server` before, in place of what runs now.
+    pub(super) fn relaunch(
+        &mut self,
+        server: &Entity<Server>,
+        launch: Launch,
+        cx: &mut Context<Self>,
+    ) {
+        let taken = self.servers.running(cx).into_iter();
+        let taken: Vec<u16> = taken
+            .map(|(_, launch)| launch.port)
+            .chain(self.on_demand.port())
+            .collect();
+        let own = server.read(cx).launch().map(|now| now.port);
+        let is_running = own.is_some();
+        let port = own.unwrap_or_else(|| free_port(launch.public_port, &taken));
+        let launch = launch.on_port(port);
+        server.update(cx, |server, cx| match is_running {
+            true => server.restart(launch, cx),
+            false => server.start(launch, cx),
+        });
     }
 
     /// What the apps are told of: the model under the shared name first, then
@@ -186,6 +224,11 @@ impl Launcher {
                 .into_iter()
                 .chain(running.iter().map(|(_, launch)| launch))
                 .find(|launch| launch.model.id == id && launch.public_port == self.config.port);
+            // Settings that are only tried are not for them.
+            let now = match self.is_tuned(id) {
+                true => self.before_tuning(id),
+                false => now,
+            };
             now.map_or_else(
                 || Launch::new(&self.config, preset).model,
                 |launch| launch.model.clone(),
@@ -204,8 +247,9 @@ impl Launcher {
 
     /// Stop the server; requests do not start it again.
     pub(super) fn stop_by_hand(&mut self, server: &Entity<Server>, cx: &mut Context<Self>) {
-        if let Some(launch) = server.read(cx).launch() {
-            self.on_demand.held.insert(launch.model.id.clone());
+        if let Some(id) = server.read(cx).launch().map(|l| l.model.id.clone()) {
+            self.leave_tuning(&id);
+            self.on_demand.held.insert(id);
         }
         server.update(cx, |server, cx| server.stop(cx));
     }

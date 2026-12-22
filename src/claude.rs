@@ -105,6 +105,7 @@ mod tests {
             port: 8081,
             context: 160_000,
             vision: false,
+            embeds: false,
         };
         let env = &overlay(&model)["env"];
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8081");
