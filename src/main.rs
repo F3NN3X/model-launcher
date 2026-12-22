@@ -9,6 +9,7 @@ mod config;
 mod door;
 mod engine;
 mod engines;
+mod family;
 mod files;
 mod fit;
 mod gate;

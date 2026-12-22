@@ -10,8 +10,10 @@ use crate::{
     apps::{LocalModel, MODEL_ID},
     config::Config,
     engine::Engine,
-    engines, packs,
-    preset::{Choice as _, Drafter, NgramTable, Preset},
+    engines,
+    family::Traits,
+    packs,
+    preset::{Choice as _, Drafter, Kv, NgramTable, Preset},
     system,
 };
 
@@ -39,8 +41,12 @@ impl Launch {
     pub fn new(config: &Config, preset: &Preset) -> Self {
         let dir = config.engine_dir(preset.engine);
         let exe = engines::exe(preset.engine, &dir);
+        let traits = config.traits(preset);
+        let preset = &traits
+            .as_ref()
+            .map_or_else(|| preset.clone(), |traits| traits.settled(preset));
         let mut args = match preset.engine {
-            Engine::Basalt => basalt_args(config, preset),
+            Engine::Basalt => basalt_args(config, preset, &traits.unwrap_or_default()),
             _ => ninfer_args(config, preset),
         };
         // Last, where they win over the same option given before.
@@ -126,21 +132,32 @@ impl Args {
     }
 }
 
-fn basalt_args(config: &Config, preset: &Preset) -> Vec<String> {
+/// Basalt refuses to start with an option that is not for its model, so those
+/// that only some take depend on `traits`.
+fn basalt_args(config: &Config, preset: &Preset, traits: &Traits) -> Vec<String> {
     let pack = config.model_path(preset.engine, &preset.model);
     // Where they are already, else in the engine's own folder.
     let totals = config.model_path(preset.engine, &packs::totals_file(&preset.model));
-    let ngram_table = match preset.ngram_table {
-        NgramTable::Direct => "direct",
-        NgramTable::Ram => "ram",
-    };
     let mut args = Args(vec!["serve".into(), pack.to_string_lossy().into()])
         .pair("--alias", MODEL_ID)
-        .pair("--max-context", preset.context.0)
-        .pair("--kv", preset.effective_kv().label())
-        .pair("--ple-io", ngram_table)
-        .pair("--max-running", preset.parallel)
-        .pair("--resident-budget-gib", preset.ram_cap_gib)
+        .pair("--max-context", preset.context.0);
+    if preset.effective_kv() != Kv::Auto {
+        args = args.pair("--kv", preset.effective_kv().label());
+    }
+    if traits.has_table() {
+        let ngram_table = match preset.ngram_table {
+            NgramTable::Direct => "direct",
+            NgramTable::Ram => "ram",
+        };
+        args = args.pair("--ple-io", ngram_table);
+    }
+    if !traits.has_one_slot() {
+        args = args.pair("--max-running", preset.parallel);
+    }
+    if preset.ram_cap_gib > 0 {
+        args = args.pair("--resident-budget-gib", preset.ram_cap_gib);
+    }
+    args = args
         .pair("--host", HOST)
         .pair("--port", config.engine_port())
         // clamp max_tokens to the remaining context instead of a 400.
@@ -157,6 +174,7 @@ fn basalt_args(config: &Config, preset: &Preset) -> Vec<String> {
         Drafter::Dflash2 => args.pair("--drafter", "dflash2"),
         Drafter::Mtp => args.pair("--drafter", "mtp"),
         Drafter::Off => args.pair("--spec", 0),
+        Drafter::Own => args,
     }
     .0
 }
@@ -296,7 +314,7 @@ mod tests {
     use std::{fs, net::TcpListener};
 
     use super::*;
-    use crate::preset::{ContextSize, IdleUnload, Kv, NATIVE_CONTEXT, Vision};
+    use crate::preset::{ContextSize, IdleUnload, NATIVE_CONTEXT, Vision};
 
     fn config() -> Config {
         Config {

@@ -24,7 +24,6 @@ use gpui_kit::{
 use super::{Launcher, Page, background::notify};
 use crate::{
     engine::Engine,
-    fit,
     jobs::{Finished, Job, Jobs, State, Work, gib},
     packs::{self, Pack},
     preset::Preset,
@@ -340,11 +339,7 @@ impl Launcher {
     ) {
         let preset = Preset {
             name: packs::name(&pack.file).into(),
-            ..Preset::default().with_model(pack.engine, pack.file.clone())
-        };
-        let preset = match self.pc(cx).flatten() {
-            Some(pc) => fit::fitted(&preset, pack.bytes, pc),
-            None => preset,
+            ..self.with_pack(Preset::default(), pack, cx)
         };
         self.fresh.retain(|(_, file)| *file != pack.file);
         // The one that a new user starts with has no model, and is only in the way.

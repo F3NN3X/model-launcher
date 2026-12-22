@@ -98,6 +98,8 @@ pub struct Launcher {
     fresh: Vec<(Engine, String)>,
     /// The guide is under way.
     in_guide: bool,
+    /// The presets were checked against their models since the last scan.
+    adapted: bool,
     test: Test,
     monitor: Entity<Monitor>,
     low_ram: LowRamAlarm,
@@ -154,6 +156,7 @@ impl Launcher {
             usage_days: 7,
             fresh: Vec::new(),
             in_guide: false,
+            adapted: false,
             test: Test::default(),
             monitor,
             low_ram: LowRamAlarm::default(),
@@ -203,7 +206,13 @@ impl Launcher {
     }
 
     fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(Preset) -> Preset) {
-        self.set_config(self.config.clone().with_preset(f), cx);
+        let config = self.config.clone().with_preset(f);
+        // What the model cannot do is not kept.
+        let preset = config.traits(config.preset()).map_or_else(
+            || config.preset().clone(),
+            |traits| traits.settled(config.preset()),
+        );
+        self.set_config(config.with_preset(|_| preset), cx);
     }
 
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -233,7 +242,10 @@ impl Launcher {
 
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.config.preset();
-        let preset = Preset::default().with_model(now.engine, now.model.clone());
+        let preset = match self.pack_of(now) {
+            Some(pack) => self.with_pack(Preset::default(), pack, cx),
+            None => Preset::default().with_model(now.engine, now.model.clone()),
+        };
         self.replace_presets(self.config.clone().with_added(preset), window, cx);
     }
 
@@ -264,6 +276,8 @@ impl Launcher {
             return;
         }
         (self.tables, self.packs) = (tables, packs);
+        self.adapted = false;
+        self.adapt_presets(window, cx);
         self.relist_models(window, cx);
         cx.notify();
     }
@@ -326,6 +340,74 @@ impl Launcher {
         let why = fit::shortage(preset, bytes, pc, self.free_vram(cx))?;
         let fitted = fit::fitted(preset, bytes, pc);
         Some((why, (fitted != *preset).then_some(fitted)))
+    }
+
+    /// Give presets settings that their models can run, once this PC is known.
+    /// Each kind of model takes other ones, and a preset may be from before the
+    /// app knew that.
+    fn adapt_presets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pc) = self.pc(cx).filter(|_| !self.adapted) else {
+            return;
+        };
+        self.adapted = true;
+        let config = self.config.clone();
+        let presets = config
+            .presets
+            .iter()
+            .map(|preset| match config.traits(preset) {
+                Some(traits) => traits.adapted(preset, pc),
+                None => preset.clone(),
+            })
+            .collect();
+        self.set_config(Config { presets, ..config }, cx);
+        self.sync(false, window, cx);
+    }
+
+    /// `preset` for the model `pack`: with the settings it had if it was for a
+    /// model of the same kind, and otherwise with the best ones for this PC.
+    fn with_pack(&self, preset: Preset, pack: &Pack, cx: &gpui_kit::App) -> Preset {
+        let pc = self.pc(cx).flatten();
+        let was_for = self.config.traits(&preset);
+        let engine = preset.engine;
+        let preset = preset.with_model(pack.engine, pack.file.clone());
+        match self.config.traits(&preset) {
+            Some(now) if was_for.is_some_and(|was| was.is_kin(&now)) => now.adapted(&preset, pc),
+            Some(now) => now.best(&preset, pc),
+            None if engine == pack.engine => preset,
+            None => pc.map_or(preset.clone(), |pc| fit::fitted(&preset, pack.bytes, pc)),
+        }
+    }
+
+    /// The selected preset with the best settings for its model and this PC;
+    /// `None` if it has them.
+    fn recommended(&self, cx: &gpui_kit::App) -> Option<Preset> {
+        let now = self.config.preset();
+        let pc = self.pc(cx).flatten();
+        let best = match self.config.traits(now) {
+            Some(traits) => traits.best(now, pc),
+            None => {
+                let pack = self.pack_of(now).filter(|pack| pack.engine.is_ninfer())?;
+                let usual = Preset::default().with_model(pack.engine, pack.file.clone());
+                let usual = Preset {
+                    context: usual.context,
+                    kv: usual.kv,
+                    drafter: usual.drafter,
+                    vision: usual.vision,
+                    ..now.clone()
+                };
+                pc.map_or(usual.clone(), |pc| fit::fitted(&usual, pack.bytes, pc))
+            }
+        };
+        (best != *now).then_some(best)
+    }
+
+    fn use_recommended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(best) = self.recommended(cx) {
+            let note = format!("Now uses {}", best.summary());
+            self.edit(cx, |_| best);
+            self.sync(false, window, cx);
+            window.push_notification(Notification::success(note), cx);
+        }
     }
 
     fn pack_of(&self, preset: &Preset) -> Option<&Pack> {

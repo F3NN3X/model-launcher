@@ -152,7 +152,7 @@ fn memory_of(preset: &Preset, bytes: u64) -> Option<u64> {
         Kv::Nvfp4 => 0.28,
         Kv::K8v4 => 0.4,
         Kv::Int8 | Kv::Fp8 => 0.52,
-        Kv::Fp16 | Kv::Bf16 => 1.,
+        Kv::Fp16 | Kv::Bf16 | Kv::Auto => 1.,
     };
     let kv = (u64::from(preset.context.0) * KV_BYTES) as f64 * share;
     let vision = if preset.has_vision() { GIB } else { 0 };

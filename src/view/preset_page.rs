@@ -18,7 +18,7 @@ use crate::{
     engine::Engine,
     jobs::gib,
     packs,
-    preset::{Choice, NATIVE_CONTEXT, Preset},
+    preset::{Choice, Preset},
     system, ui,
 };
 
@@ -34,6 +34,17 @@ impl Launcher {
             "Changes are saved as you make them and used at the next start",
             h_flex()
                 .gap(px(8.))
+                .child(
+                    Button::new("recommended")
+                        .label("Recommended settings")
+                        .tooltip("The best ones for this model and PC")
+                        .outline()
+                        .small()
+                        .disabled(self.recommended(cx).is_none())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.use_recommended(window, cx)),
+                        ),
+                )
                 .child(
                     Button::new("duplicate")
                         .label("Duplicate")
@@ -91,7 +102,8 @@ impl Launcher {
         ];
         let model = ui::card(model.into_iter().chain(memory_row));
 
-        let forced_kv = p.effective_kv() != p.kv || p.context.0 >= NATIVE_CONTEXT;
+        let traits = &f.traits;
+        let forced_kv = p.effective_kv() != p.kv;
         let kv_about = if forced_kv {
             "nvfp4 is used, since nothing larger fits this context".into()
         } else {
@@ -99,21 +111,27 @@ impl Launcher {
         };
         let is_basalt = p.engine == Engine::Basalt;
         let basalt_only = |row: AnyElement| is_basalt.then_some(row);
+        let has_kv_choice = !is_basalt || traits.kvs().len() > 1;
         let memory = [
             Some(choice_row("Context", &f.context, p.context, p.engine)),
-            Some(ui::row(
-                "KV cache",
-                Some(kv_about),
-                div()
-                    .w(px(NARROW))
-                    .child(Select::new(&f.kv).accessibility_label("KV cache")),
-            )),
+            Some(if has_kv_choice {
+                ui::row(
+                    "KV cache",
+                    Some(kv_about),
+                    div()
+                        .w(px(NARROW))
+                        .child(Select::new(&f.kv).accessibility_label("KV cache")),
+                )
+            } else {
+                fixed_row("KV cache", "Basalt picks it for this model")
+            }),
             basalt_only(choice_row(
                 "N-gram table",
                 &f.ngram_table,
                 p.ngram_table,
                 p.engine,
-            )),
+            ))
+            .filter(|_| traits.has_table()),
             basalt_only(ui::row(
                 "RAM limit",
                 Some(ram_about(p.ram_cap_gib, running)),
@@ -122,7 +140,8 @@ impl Launcher {
                         .accessibility_label("RAM limit, GiB")
                         .suffix("GiB"),
                 ),
-            )),
+            ))
+            .filter(|_| traits.has_experts()),
             basalt_only(choice_row(
                 "Unload when idle",
                 &f.idle_unload,
@@ -131,7 +150,7 @@ impl Launcher {
             )),
         ];
 
-        let sees = packs::can_see(&p.model);
+        let sees = packs::can_see(&p.model) && (!is_basalt || traits.can_see());
         let drafting = if p.effective_drafter() == p.drafter {
             choice_row("Drafting", &f.drafter, p.drafter, p.engine)
         } else {
@@ -145,13 +164,17 @@ impl Launcher {
             } else {
                 fixed_row("Vision", "This model only reads text")
             }),
-            Some(ui::row(
-                "Requests at once",
-                Some("1 to 64; more wait their turn".into()),
-                div()
-                    .w(px(NARROW))
-                    .child(NumberInput::new(&f.parallel).accessibility_label("Requests at once")),
-            )),
+            Some(if is_basalt && traits.has_one_slot() {
+                fixed_row("Requests at once", "This model answers one at a time")
+            } else {
+                ui::row(
+                    "Requests at once",
+                    Some("1 to 64; more wait their turn".into()),
+                    div().w(px(NARROW)).child(
+                        NumberInput::new(&f.parallel).accessibility_label("Requests at once"),
+                    ),
+                )
+            }),
         ];
 
         let extra = ui::row(
@@ -254,11 +277,14 @@ fn fixed_row(title: &'static str, why: &'static str) -> AnyElement {
 /// some room too. A running server holds RAM that the next start gets back, so
 /// what is free then says nothing.
 fn ram_about(cap: u32, running: bool) -> SharedString {
+    if cap == 0 {
+        return "0: what the model needs, as far as RAM is free".into();
+    }
     match system::free_ram_gib().filter(|_| !running) {
         Some(free) if free < f64::from(cap) + 4. => {
             format!("Only {free:.0} GiB is free now, which is tight for this limit").into()
         }
-        Some(free) => format!("For reading long prompts; {free:.0} GiB is free now").into(),
-        None => "For reading long prompts; more than 6 GiB gains little".into(),
+        Some(free) => format!("{free:.0} GiB is free now; 0 lets Basalt decide").into(),
+        None => "For what does not fit on the card; 0 lets Basalt decide".into(),
     }
 }

@@ -49,6 +49,10 @@ copy in *Settings*, get a model on the *Models* page and choose it in a preset.
 - **Start server** checks the engine, the model and the port first. With a server
   running, selecting another preset turns the button into *Switch to …*, and
   changing the running one offers *Restart to apply*.
+- **Settings follow the model.** Basalt's models each take other settings, which the
+  app reads from the model file. It lists only what the model accepts, and a new
+  preset starts with what suits the model and your PC. *Recommended settings* goes
+  back to that.
 - **Will probably not fit** shows on a preset that needs more video memory than the
   card has or other apps leave free, and *Start server* asks first. *Use settings
   that fit* picks a smaller KV cache, then a shorter context. It is an estimate.
@@ -228,10 +232,10 @@ cargo build --release     # target\release\model-launcher.exe
 cargo test
 ```
 
-A tag such as `v0.3.0`, with the same version in `Cargo.toml`, has GitHub test,
+A tag such as `v0.3.1`, with the same version in `Cargo.toml`, has GitHub test,
 build and publish the installer. To build that yourself, use
 [Inno Setup](https://jrsoftware.org/isinfo.php):
-`iscc /DVersion=0.3.0 installer\setup.iss`.
+`iscc /DVersion=0.3.1 installer\setup.iss`.
 
 To click through and screenshot a debug build from a script, use the kit's
 driver, which reads one command per line:
@@ -250,6 +254,7 @@ runs beside a normal copy.
 | File | What it does |
 | --- | --- |
 | `src/engine.rs` | The engines |
+| `src/family.rs` | What each kind of Basalt model accepts and runs best with |
 | `src/preset.rs` | A preset and the choices for each setting, with their texts |
 | `src/engines.rs` | Installs and updates engines |
 | `src/packs.rs` | Finds models; names and abilities of the known ones |

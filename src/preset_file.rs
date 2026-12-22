@@ -28,7 +28,7 @@ pub fn read(text: &str) -> Result<Vec<Preset>> {
     );
     for preset in &file.presets {
         ensure!(
-            (1..=64).contains(&preset.parallel) && (1..=1024).contains(&preset.ram_cap_gib),
+            (1..=64).contains(&preset.parallel) && preset.ram_cap_gib <= 1024,
             "“{}” has a setting that is out of range",
             preset.name
         );

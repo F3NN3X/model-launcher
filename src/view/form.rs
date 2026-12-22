@@ -11,6 +11,7 @@ use super::Launcher;
 use crate::{
     config::{AtOnce, Config, Theme},
     engine::Engine,
+    family::Traits,
     packs::{self, Pack},
     preset::{Choice, ContextSize, Drafter, IdleUnload, Kv, NgramTable, Preset, Vision},
 };
@@ -42,8 +43,9 @@ pub(super) struct Fields {
     pub theme: Entity<Options>,
     pub downloads_at_once: Entity<Options>,
     pub download_limit: Entity<InputState>,
-    /// The engine whose choices the selects list.
+    /// The engine and the model whose choices the selects list.
     engine: Engine,
+    pub traits: Traits,
 }
 
 const THEMES: [(Theme, &str); 3] = [
@@ -74,9 +76,11 @@ impl Fields {
         cx: &mut Context<Launcher>,
     ) -> (Self, Vec<Subscription>) {
         let engine = config.preset().engine;
+        let traits = config.traits(config.preset()).unwrap_or_default();
         let mut subs = Vec::new();
         let mut form = Form {
             engine,
+            traits: traits.clone(),
             subs: &mut subs,
             window,
             cx,
@@ -99,7 +103,7 @@ impl Fields {
             }),
             vision: form.choice(|p, vision: Vision| Preset { vision, ..p }),
             ram_cap: form.number(|c, n| {
-                let ram_cap_gib = (1..=1024).contains(&n).then_some(n)?;
+                let ram_cap_gib = (n <= 1024).then_some(n)?;
                 Some(c.with_preset(|p| Preset { ram_cap_gib, ..p }))
             }),
             parallel: form.number(|c, n| {
@@ -151,6 +155,7 @@ impl Fields {
                 })
             }),
             engine,
+            traits,
         };
         (fields, subs)
     }
@@ -159,6 +164,7 @@ impl Fields {
 /// Makes fields that change the settings whenever their value is usable.
 struct Form<'a, 'b> {
     engine: Engine,
+    traits: Traits,
     subs: &'a mut Vec<Subscription>,
     window: &'a mut Window,
     cx: &'a mut Context<'b, Launcher>,
@@ -175,7 +181,9 @@ impl Form<'_, '_> {
                 let Some(pack) = ix.and_then(|ix| this.packs.get(ix)).cloned() else {
                     return;
                 };
-                this.edit(cx, |p| p.with_model(pack.engine, pack.file));
+                let preset = this.config.preset().clone();
+                let preset = this.with_pack(preset, &pack, cx);
+                this.edit(cx, |_| preset);
                 this.sync(false, window, cx);
             },
         );
@@ -192,15 +200,17 @@ impl Form<'_, '_> {
         &mut self,
         apply: impl Fn(Preset, T) -> Preset + 'static,
     ) -> Entity<Options> {
-        let state = self.select(choice_labels::<T>(self.engine));
+        let state = self.select(choice_labels::<T>(self.engine, &self.traits));
         let sub = self.cx.subscribe_in(
             &state,
             self.window,
-            move |this, state, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+            move |this, state, _: &SelectEvent<Vec<SharedString>>, window, cx| {
                 let ix = state.read(cx).selected_index(cx).map(|ix| ix.row);
-                let options = T::options(this.fields.engine);
+                let options = T::offered(this.fields.engine, &this.fields.traits);
                 if let Some(choice) = ix.and_then(|ix| options.get(ix)) {
                     this.edit(cx, |p| apply(p, *choice));
+                    // One setting can change another.
+                    this.sync(false, window, cx);
                 }
             },
         );
@@ -331,11 +341,12 @@ impl Launcher {
     pub(super) fn sync(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (f, c) = (&mut self.fields, &self.config);
         let p = c.preset();
-        if f.engine != p.engine {
-            f.engine = p.engine;
-            relist::<ContextSize>(&f.context, p.engine, window, cx);
-            relist::<Kv>(&f.kv, p.engine, window, cx);
-            relist::<Drafter>(&f.drafter, p.engine, window, cx);
+        let traits = c.traits(p).unwrap_or_default();
+        if (f.engine, &f.traits) != (p.engine, &traits) {
+            (f.engine, f.traits) = (p.engine, traits);
+            relist::<ContextSize>(&f.context, f, window, cx);
+            relist::<Kv>(&f.kv, f, window, cx);
+            relist::<Drafter>(&f.drafter, f, window, cx);
         }
         set_text(&f.name, &p.name, force, window, cx);
         set_text(&f.extra_options, &p.extra_options, force, window, cx);
@@ -367,12 +378,12 @@ impl Launcher {
             .iter()
             .position(|pack| pack.engine == p.engine && pack.file == p.model);
         set_index(&f.model, model_ix, window, cx);
-        set_choice(&f.context, p.engine, p.context, window, cx);
-        set_choice(&f.kv, p.engine, p.kv, window, cx);
-        set_choice(&f.drafter, p.engine, p.drafter, window, cx);
-        set_choice(&f.ngram_table, p.engine, p.ngram_table, window, cx);
-        set_choice(&f.idle_unload, p.engine, p.idle_unload_secs, window, cx);
-        set_choice(&f.vision, p.engine, p.vision, window, cx);
+        set_choice(&f.context, f, p.context, window, cx);
+        set_choice(&f.kv, f, p.kv, window, cx);
+        set_choice(&f.drafter, f, p.drafter, window, cx);
+        set_choice(&f.ngram_table, f, p.ngram_table, window, cx);
+        set_choice(&f.idle_unload, f, p.idle_unload_secs, window, cx);
+        set_choice(&f.vision, f, p.vision, window, cx);
     }
 }
 
@@ -383,17 +394,16 @@ fn pack_labels(packs: &[Pack]) -> Vec<SharedString> {
         .collect()
 }
 
-fn choice_labels<T: Choice>(engine: Engine) -> Vec<SharedString> {
-    T::options(engine)
+fn choice_labels<T: Choice>(engine: Engine, traits: &Traits) -> Vec<SharedString> {
+    T::offered(engine, traits)
         .iter()
         .map(|c| c.label().into())
         .collect()
 }
 
-fn relist<T: Choice>(state: &Entity<Options>, engine: Engine, window: &mut Window, cx: &mut App) {
-    state.update(cx, |s, cx| {
-        s.set_items(choice_labels::<T>(engine), window, cx)
-    });
+fn relist<T: Choice>(state: &Entity<Options>, f: &Fields, window: &mut Window, cx: &mut App) {
+    let labels = choice_labels::<T>(f.engine, &f.traits);
+    state.update(cx, |s, cx| s.set_items(labels, window, cx));
 }
 
 fn set_text(
@@ -423,12 +433,13 @@ fn set_number(
 
 fn set_choice<T: Choice>(
     state: &Entity<Options>,
-    engine: Engine,
+    f: &Fields,
     value: T,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let ix = T::options(engine).iter().position(|c| *c == value);
+    let options = T::offered(f.engine, &f.traits);
+    let ix = options.iter().position(|c| *c == value);
     set_index(state, ix, window, cx);
 }
 

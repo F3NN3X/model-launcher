@@ -4,11 +4,15 @@ use serde::{Deserialize, Serialize};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::{bench::Speed, engine::Engine, packs};
+use crate::{bench::Speed, engine::Engine, family::Traits, packs};
 
 /// A setting picked from a fixed list, which depends on the engine.
 pub trait Choice: Copy + PartialEq + 'static {
     fn options(engine: Engine) -> &'static [Self];
+    /// Those that the model takes. `traits` are only of Basalt's models.
+    fn offered(engine: Engine, _: &Traits) -> Vec<Self> {
+        Self::options(engine).to_vec()
+    }
     fn label(self) -> &'static str;
     /// What picking it means, shown under the setting's title.
     fn about(self, engine: Engine) -> &'static str;
@@ -20,7 +24,7 @@ pub const NATIVE_CONTEXT: u32 = 1_048_576;
 const BF16_CONTEXT: u32 = 150_000;
 
 /// The most tokens a conversation can hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ContextSize(pub u32);
 
@@ -28,6 +32,9 @@ impl Choice for ContextSize {
     fn options(engine: Engine) -> &'static [Self] {
         match engine {
             Engine::Basalt => &[
+                Self(32_768),
+                Self(65_536),
+                Self(131_072),
                 Self(160_000),
                 Self(262_144),
                 Self(524_288),
@@ -44,11 +51,22 @@ impl Choice for ContextSize {
         }
     }
 
+    fn offered(engine: Engine, traits: &Traits) -> Vec<Self> {
+        let mut sizes = Self::options(engine).to_vec();
+        if engine == Engine::Basalt {
+            sizes.retain(|size| size.0 <= traits.max_context());
+        }
+        sizes
+    }
+
     fn label(self) -> &'static str {
         match self.0 {
             32_000 => "32,000",
+            32_768 => "32,768",
             64_000 => "64,000",
+            65_536 => "65,536",
             100_000 => "100,000",
+            131_072 => "131,072",
             160_000 => "160,000",
             200_000 => "200,000",
             262_000 => "262,000",
@@ -61,15 +79,16 @@ impl Choice for ContextSize {
 
     fn about(self, _: Engine) -> &'static str {
         match self.0 {
-            32_000 => "Tokens. For chats; too short for coding tools",
-            64_000 => "Tokens. For chats and short coding sessions",
+            32_000 | 32_768 => "Tokens. For chats; too short for coding tools",
+            64_000 | 65_536 => "Tokens. For chats and short coding sessions",
             100_000 => "Tokens. Leaves room for the bf16 KV cache",
+            131_072 => "Tokens. For coding tools, in sessions that are not too long",
             160_000 => "Tokens. Just enough for long Claude Code sessions",
             200_000 => "Tokens. Needs a compressed KV cache",
             262_000 => "Tokens. The most ninfer takes; best with the nvfp4 KV cache",
-            262_144 => "Tokens. As fast as 160,000, since memory is only used as it fills",
+            262_144 => "Tokens. Enough for long sessions; memory is only used as it fills",
             524_288 => "Tokens",
-            NATIVE_CONTEXT => "Tokens. The model's native maximum; always uses the nvfp4 KV cache",
+            NATIVE_CONTEXT => "Tokens. The most Basalt takes; always uses the smallest KV cache",
             _ => "Tokens, as set in config.toml",
         }
     }
@@ -85,6 +104,8 @@ pub enum Kv {
     K8v4,
     Fp8,
     Bf16,
+    /// Left to Basalt, for models this app knows nothing about.
+    Auto,
 }
 
 impl Choice for Kv {
@@ -92,6 +113,13 @@ impl Choice for Kv {
         match engine {
             Engine::Basalt => &[Self::Nvfp4, Self::Int8, Self::Fp16, Self::K8v4],
             _ => &[Self::K8v4, Self::Nvfp4, Self::Fp8, Self::Int8, Self::Bf16],
+        }
+    }
+
+    fn offered(engine: Engine, traits: &Traits) -> Vec<Self> {
+        match engine {
+            Engine::Basalt => traits.kvs().to_vec(),
+            _ => Self::options(engine).to_vec(),
         }
     }
 
@@ -103,6 +131,7 @@ impl Choice for Kv {
             Self::K8v4 => "k8v4",
             Self::Fp8 => "fp8",
             Self::Bf16 => "bf16",
+            Self::Auto => "Automatic",
         }
     }
 
@@ -116,10 +145,12 @@ impl Choice for Kv {
                 "Basalt's quality pick; slower when two long conversations run"
             }
             (Self::Int8, _) => "8-bit integers; larger",
-            (Self::Fp16, _) => "The engine's own default, and the largest",
-            (Self::K8v4, Engine::Basalt) => "Accepted, but not measured on Qwen4",
+            (Self::Fp16, _) => "The most exact, and the largest",
+            (Self::K8v4, Engine::Basalt) => "Accepted, but not measured",
             (Self::K8v4, _) => "More exact than nvfp4 for a little more memory",
+            (Self::Fp8, Engine::Basalt) => "8-bit floats; as good as the model needs",
             (Self::Fp8, _) => "8-bit floats for keys and values",
+            (Self::Auto, _) => "Basalt picks it",
             (Self::Bf16, _) => "Uncompressed; above 150,000 tokens nvfp4 is used instead",
         }
     }
@@ -161,6 +192,8 @@ pub enum Drafter {
     Dflash2,
     Mtp,
     Off,
+    /// The one that Basalt uses for the model.
+    Own,
 }
 
 impl Choice for Drafter {
@@ -171,16 +204,25 @@ impl Choice for Drafter {
         }
     }
 
+    fn offered(engine: Engine, traits: &Traits) -> Vec<Self> {
+        match engine {
+            Engine::Basalt => traits.drafters(),
+            _ => Self::options(engine).to_vec(),
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Dflash2 => "DFlash 2",
             Self::Mtp => "MTP",
             Self::Off => "Off",
+            Self::Own => "The model's own",
         }
     }
 
     fn about(self, engine: Engine) -> &'static str {
         match (self, engine) {
+            (Self::Own, _) => "Faster; the drafter that Basalt has for this model",
             (Self::Dflash2, Engine::Basalt) => "Fastest, most of all on code, JSON and tool calls",
             (Self::Dflash2, _) => "Faster when much of the prompt is cached",
             (Self::Mtp, Engine::Basalt) => "Faster than no drafting, slower than DFlash 2",
@@ -213,7 +255,9 @@ impl Choice for NgramTable {
     fn about(self, _: Engine) -> &'static str {
         match self {
             Self::Direct => "Takes no RAM",
-            Self::Ram => "Reads faster, but locks about 10.7 GiB of RAM",
+            Self::Ram => {
+                "Reads faster, but keeps all of it in RAM: 10.7 GiB for Qwen4 35B, far more for larger models"
+            }
         }
     }
 }
@@ -259,6 +303,7 @@ pub struct Preset {
     pub vision: Vision,
     pub drafter: Drafter,
     pub ngram_table: NgramTable,
+    /// 0 leaves it to Basalt.
     pub ram_cap_gib: u32,
     pub idle_unload_secs: IdleUnload,
     pub parallel: u32,
@@ -348,7 +393,8 @@ impl Preset {
     /// with nvfp4, and bf16 does not fit beside a long one.
     pub fn effective_kv(&self) -> Kv {
         let too_large = self.kv == Kv::Bf16 && self.context.0 > BF16_CONTEXT;
-        if self.context.0 >= NATIVE_CONTEXT || too_large {
+        let is_small = matches!(self.kv, Kv::Fp8 | Kv::Auto);
+        if self.context.0 >= NATIVE_CONTEXT && !is_small || too_large {
             Kv::Nvfp4
         } else {
             self.kv

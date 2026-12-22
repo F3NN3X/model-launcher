@@ -199,6 +199,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.adapt_presets(window, cx);
         // Only now is it known which engine suits the card.
         if self.page == Page::Guide && self.is_hub_new() {
             self.prepare_guide(cx);

@@ -12,7 +12,9 @@ use crate::{
     apps::App,
     bench::Speed,
     engine::Engine,
-    engines, files, packs,
+    engines,
+    family::{self, Traits},
+    files, packs,
     preset::{IdleUnload, Preset},
 };
 
@@ -175,6 +177,14 @@ impl Config {
             .map(|dir| dir.join(file))
             .find(|path| path.is_file())
             .unwrap_or_else(|| self.models_dir(engine).join(file))
+    }
+
+    /// What the preset's model says about itself; only Basalt's do.
+    pub fn traits(&self, preset: &Preset) -> Option<Traits> {
+        if preset.engine != Engine::Basalt || preset.model.is_empty() {
+            return None;
+        }
+        family::traits(&self.model_path(preset.engine, &preset.model))
     }
 
     /// The most exact n-gram table there is for the model `file`, if its
