@@ -23,17 +23,27 @@ use windows_sys::Win32::{
 
 /// Physical memory not in use, in GiB.
 pub fn free_ram_gib() -> Option<f64> {
+    memory().map(|status| status.ullAvailPhys as f64 / f64::from(1 << 30))
+}
+
+/// All physical memory.
+pub fn total_ram_bytes() -> Option<u64> {
+    memory().map(|status| status.ullTotalPhys)
+}
+
+fn memory() -> Option<MEMORYSTATUSEX> {
     let mut status = MEMORYSTATUSEX {
         dwLength: mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
     // SAFETY: dwLength is set, as the call requires.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-    ok.then(|| status.ullAvailPhys as f64 / f64::from(1 << 30))
+    ok.then_some(status)
 }
 
-/// What the user may still write to the drive that `dir` is on.
+/// What the user may still write to the drive that `dir` is on, or will be.
 pub fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    let dir = dir.ancestors().find(|dir| dir.is_dir())?;
     let dir: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;
     // SAFETY: `dir` ends in a zero, and the numbers not asked for may be null.

@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui_kit::{AppContext as _, Context, Task};
 use nvml_wrapper::Nvml;
 
-use crate::system;
+use crate::{fit::Pc, system};
 
 const POLL: Duration = Duration::from_secs(2);
 /// Basalt ends requests when less than 1 GiB is left, so warn well before.
@@ -18,6 +18,8 @@ pub struct Memory {
     /// Used and total on the first card, in GiB; `None` without NVIDIA's driver.
     pub vram: Option<(f64, f64)>,
     pub free_ram: Option<f64>,
+    /// What models can count on; `None` without an NVIDIA card.
+    pub pc: Option<Pc>,
 }
 
 impl Memory {
@@ -28,12 +30,23 @@ impl Memory {
         Self {
             vram,
             free_ram: system::free_ram_gib().map(tenths),
+            pc: nvml.and_then(read_pc),
         }
     }
 
     pub fn is_low(&self) -> bool {
         self.free_ram.is_some_and(|free| free < LOW_RAM_GIB)
     }
+}
+
+fn read_pc(nvml: &Nvml) -> Option<Pc> {
+    let card = nvml.device_by_index(0).ok()?;
+    let compute = card.cuda_compute_capability().ok()?;
+    Some(Pc {
+        compute: (compute.major, compute.minor),
+        vram: card.memory_info().ok()?.total,
+        ram: system::total_ram_bytes()?,
+    })
 }
 
 /// Rounded as it is shown, so the window is only drawn again for a change.
@@ -43,6 +56,8 @@ fn tenths(value: f64) -> f64 {
 
 pub struct Monitor {
     memory: Memory,
+    /// Whether it has looked at the card at all.
+    ready: bool,
     _poll: Task<()>,
 }
 
@@ -57,7 +72,8 @@ impl Monitor {
                     .await;
                 nvml = back;
                 let updated = this.update(cx, |this, cx| {
-                    if this.memory != memory {
+                    if !this.ready || this.memory != memory {
+                        this.ready = true;
                         this.memory = memory;
                         cx.notify();
                     }
@@ -70,8 +86,13 @@ impl Monitor {
         });
         Self {
             memory: Memory::default(),
+            ready: false,
             _poll: poll,
         }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready
     }
 
     pub fn memory(&self) -> Memory {
@@ -109,8 +130,8 @@ mod tests {
         let mut alarm = LowRamAlarm::default();
         let mut check = |free| {
             alarm.check(Memory {
-                vram: None,
                 free_ram: Some(free),
+                ..Memory::default()
             })
         };
         let told: Vec<_> = [12., 2.5, 2., 4., 2.5, 6., 2.9].map(&mut check).into();

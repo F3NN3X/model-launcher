@@ -1,18 +1,23 @@
 //! The apps that use the model, and keeping them up to date with the server.
 
+use std::path::PathBuf;
+
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _, button::Button, clipboard::Clipboard, h_flex,
     notification::Notification, switch::Switch, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
-    px,
+    AnyElement, Context, Div, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
+    div, px,
 };
 
 use super::Launcher;
 use crate::{
     apps::{App, LocalModel, MODEL_ID, State},
+    claude,
+    config::Config,
     launch::Launch,
+    server::Status,
     ui,
 };
 
@@ -92,18 +97,11 @@ impl Launcher {
         let outdated = App::ALL.iter().zip(&self.app_states).any(|(app, state)| {
             *state == State::Outdated && !self.config.skipped_apps.contains(app)
         });
-        let follow = ui::card([
-            ui::row(
-                "Claude Code",
-                Some("Set ANTHROPIC_BASE_URL to the address without /v1".into()),
-                div(),
-            ),
-            ui::row(
-                "T3 Code, Orca, Paseo and OpenChamber",
-                Some("Their local models come from OpenCode, pi or Claude Code".into()),
-                div(),
-            ),
-        ]);
+        let follow = ui::card([ui::row(
+            "T3 Code, Orca, Paseo and OpenChamber",
+            Some("Their local models come from OpenCode, pi or Claude Code".into()),
+            div(),
+        )]);
 
         v_flex()
             .gap(px(24.))
@@ -123,8 +121,68 @@ impl Launcher {
             ))
             .child(ui::section("Server", None, server))
             .child(ui::section("Kept up to date", None, ui::card(rows)))
+            .child(ui::section("Claude Code", None, self.claude_card(cx)))
             .child(ui::section("Follow by themselves", None, follow))
             .into_any_element()
+    }
+
+    /// Opening Claude Code on the model, without changing its settings.
+    fn claude_card(&self, cx: &mut Context<Self>) -> Div {
+        let found = claude::find().is_some();
+        let ready = matches!(
+            self.server.read(cx).status(),
+            Status::Ready | Status::Asleep
+        );
+        let folder = self
+            .config
+            .claude_folder
+            .as_ref()
+            .filter(|dir| dir.is_dir());
+        let about: SharedString = match folder {
+            _ if !found => "Not found on this computer".into(),
+            _ if !ready => "Start the server to open it on the model".into(),
+            Some(dir) => format!(
+                "Uses the model in that window only. Last in {}",
+                dir.display()
+            )
+            .into(),
+            None => "Uses the model in that window only; your own login stays as it is".into(),
+        };
+        let again =
+            folder.cloned().map(|dir| {
+                Button::new("claude-again")
+                    .label("Open")
+                    .accessibility_label("Open Claude Code in the last folder")
+                    .outline()
+                    .small()
+                    .disabled(!ready || !found)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_claude(dir.clone(), window, cx)
+                    }))
+            });
+        let pick = Button::new("claude-pick")
+            .label("Open in a folder…")
+            .accessibility_label("Open Claude Code in a folder")
+            .outline()
+            .small()
+            .disabled(!ready || !found)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.pick_folder(None, window, cx, Self::open_claude);
+            }));
+        let buttons = h_flex().gap(px(8.)).children(again).child(pick);
+        ui::card([ui::row("Claude Code", Some(about), buttons)])
+    }
+
+    fn open_claude(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = claude::open(&dir, &self.served_model(cx)) {
+            let note = format!("Claude Code was not opened: {err:#}");
+            return window.push_notification(Notification::error(note), cx);
+        }
+        let config = Config {
+            claude_folder: Some(dir),
+            ..self.config.clone()
+        };
+        self.set_config(config, cx);
     }
 
     fn app_row(&self, app: App, state: &State, cx: &mut Context<Self>) -> AnyElement {

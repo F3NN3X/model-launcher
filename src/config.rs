@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{apps::App, engine::Engine, files, packs, preset::Preset};
+use crate::{apps::App, bench::Speed, engine::Engine, engines, files, packs, preset::Preset};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -21,7 +21,17 @@ pub struct Config {
     /// The unpacked releases of ninfer and its fork, each with a `models` folder.
     pub ninfer_dir: PathBuf,
     pub ninfer_all_dir: PathBuf,
+    /// The versions in use of the engines that the app installed. For the others
+    /// the user's own copies above are used.
+    pub managed: Vec<Managed>,
+    /// One folder for all models, with a subfolder for each engine. Without it
+    /// each engine has its own.
+    pub models_folder: Option<PathBuf>,
     pub port: u16,
+    /// Let other devices in the network use the model.
+    pub share: bool,
+    /// The folder Claude Code was last opened in.
+    pub claude_folder: Option<PathBuf>,
     /// Start the selected preset when the app starts.
     pub start_server: bool,
     /// The user has been told that closing the window leaves the app running.
@@ -41,6 +51,12 @@ pub struct ModelFolder {
     pub path: PathBuf,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Managed {
+    pub engine: Engine,
+    pub version: String,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -48,8 +64,12 @@ impl Default for Config {
             basalt_models_dir: r"C:\basalt-models".into(),
             ninfer_dir: r"C:\ninfer".into(),
             ninfer_all_dir: r"C:\ninfer-all".into(),
+            managed: Vec::new(),
+            models_folder: None,
             // not the engines' own 8080, which many other servers use too.
             port: 8081,
+            share: false,
+            claude_folder: None,
             start_server: false,
             knows_tray: false,
             skipped_apps: Vec::new(),
@@ -64,7 +84,28 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn engine_dir(&self, engine: Engine) -> &Path {
+    /// The engine in use: the app's version of it, or else the user's copy.
+    pub fn engine_dir(&self, engine: Engine) -> PathBuf {
+        match self.managed_version(engine) {
+            Some(version) => engines::dir(engine, version),
+            None => self.own_engine_dir(engine).into(),
+        }
+    }
+
+    pub fn managed_version(&self, engine: Engine) -> Option<&str> {
+        let managed = self.managed.iter().find(|m| m.engine == engine)?;
+        Some(&managed.version)
+    }
+
+    /// Use the app's `version` of the engine, or the user's copy without one.
+    pub fn with_managed(mut self, engine: Engine, version: Option<String>) -> Self {
+        self.managed.retain(|m| m.engine != engine);
+        let managed = version.map(|version| Managed { engine, version });
+        self.managed.extend(managed);
+        self
+    }
+
+    pub fn own_engine_dir(&self, engine: Engine) -> &Path {
         match engine {
             Engine::Basalt => &self.basalt_dir,
             Engine::Ninfer => &self.ninfer_dir,
@@ -74,9 +115,10 @@ impl Config {
 
     /// The engine's own models folder, where downloads go.
     pub fn models_dir(&self, engine: Engine) -> PathBuf {
-        match engine {
-            Engine::Basalt => self.basalt_models_dir.clone(),
-            _ => self.engine_dir(engine).join("models"),
+        match (&self.models_folder, engine) {
+            (Some(all), _) => all.join(engine.folder()),
+            (None, Engine::Basalt) => self.basalt_models_dir.clone(),
+            _ => self.own_engine_dir(engine).join("models"),
         }
     }
 
@@ -117,6 +159,26 @@ impl Config {
             self.model_folders.push(ModelFolder { engine, path });
         }
         self
+    }
+
+    /// Keep all models in one folder, or each engine's in its own again. The
+    /// folders used until now are still looked in while they have models.
+    pub fn with_models_folder(self, all: Option<PathBuf>) -> Self {
+        let before = Engine::ALL.map(|engine| (engine, self.models_dir(engine)));
+        let mut config = Self {
+            models_folder: all,
+            ..self
+        };
+        for (engine, dir) in before {
+            if packs::in_use(engine, &dir) {
+                config = config.with_model_folder(engine, dir);
+            }
+        }
+        for engine in Engine::ALL {
+            let own = config.models_dir(engine);
+            config = config.without_model_folder(engine, &own);
+        }
+        config
     }
 
     /// Forget the folder `path` for `engine`; its own one stays.
@@ -160,6 +222,19 @@ impl Config {
         self
     }
 
+    /// Keep what a test of the preset `name` found, unless its settings have been
+    /// changed since.
+    pub fn with_speed(mut self, name: &str, speed: Speed) -> Self {
+        let tested = self
+            .presets
+            .iter_mut()
+            .find(|p| p.name == name && p.settings_id() == speed.settings);
+        if let Some(preset) = tested {
+            preset.speed = Some(speed);
+        }
+        self
+    }
+
     /// Keep `app` up to date, or leave it alone.
     pub fn with_app(mut self, app: App, on: bool) -> Self {
         self.skipped_apps.retain(|skipped| *skipped != app);
@@ -182,6 +257,20 @@ impl Config {
             self.presets.remove(self.selected);
         }
         self.normalised()
+    }
+
+    /// Remove the presets `gone` says yes to. The selected one stays selected,
+    /// or else the one that takes its place.
+    pub fn without_presets(self, gone: impl Fn(&Preset) -> bool) -> Self {
+        let before = &self.presets[..self.selected];
+        let selected = before.iter().filter(|p| !gone(p)).count();
+        let presets = self.presets.into_iter().filter(|p| !gone(p)).collect();
+        Self {
+            presets,
+            selected,
+            ..self
+        }
+        .normalised()
     }
 }
 
@@ -288,6 +377,67 @@ mod tests {
         assert_eq!(config.engine_dir(Engine::Basalt), Path::new(r"E:\basalt"));
         assert_eq!(config.models_dir(Engine::Basalt), Path::new(r"E:\packs"));
         assert_eq!(config.preset().engine, Engine::Basalt);
+    }
+
+    #[test]
+    fn a_managed_engine_does_not_move_the_models() {
+        let own = Config::default();
+        let managed = own
+            .clone()
+            .with_managed(Engine::Ninfer, Some("1.0".into()))
+            .with_managed(Engine::Ninfer, Some("1.1".into()));
+        assert_eq!(managed.managed_version(Engine::Ninfer), Some("1.1"));
+        assert!(managed.engine_dir(Engine::Ninfer).ends_with("ninfer/1.1"));
+        assert_eq!(
+            managed.models_dir(Engine::Ninfer),
+            own.models_dir(Engine::Ninfer)
+        );
+        assert_eq!(managed.with_managed(Engine::Ninfer, None), own);
+    }
+
+    #[test]
+    fn one_folder_for_all_still_finds_what_is_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, all) = (dir.path().join("old"), dir.path().join("all"));
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("m.basalt"), "").unwrap();
+        let before = Config {
+            basalt_models_dir: old.clone(),
+            ..Config::default()
+        };
+        let config = before.clone().with_models_folder(Some(all.clone()));
+        assert_eq!(config.models_dir(Engine::Basalt), all.join("basalt"));
+        assert_eq!(config.models_dir(Engine::NinferAll), all.join("ninfer-all"));
+        assert_eq!(
+            config.model_path(Engine::Basalt, "m.basalt"),
+            old.join("m.basalt")
+        );
+        // The others were empty, so there is nothing to look for in them.
+        assert_eq!(config.model_folders.len(), 1);
+        assert_eq!(config.with_models_folder(None), before);
+    }
+
+    #[test]
+    fn removing_several_presets_keeps_the_selected_one() {
+        let named = |name: &str| Preset {
+            name: name.into(),
+            ..Preset::default()
+        };
+        let config = Config {
+            presets: ["a", "x", "b", "x", "c"].map(named).into(),
+            ..Config::default()
+        };
+        let selected_after = |ix| {
+            let left = config
+                .clone()
+                .with_selected(ix)
+                .without_presets(|p| p.name == "x");
+            assert_eq!(left.presets.len(), 3);
+            left.preset().name.clone()
+        };
+        assert_eq!([0, 1, 2, 4].map(selected_after), ["a", "b", "b", "c"]);
+        // There is always one left to show.
+        assert_eq!(config.without_presets(|_| true).presets.len(), 1);
     }
 
     #[test]

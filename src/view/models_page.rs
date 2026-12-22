@@ -1,19 +1,24 @@
 //! The models on this computer: what they take, moving and deleting them, and
 //! the downloads and moves under way.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariant},
     h_flex,
+    input::Input,
     notification::Notification,
     progress::Progress,
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window, div, px,
+    AnyElement, App, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use super::{Launcher, Page, background::notify};
@@ -22,7 +27,9 @@ use crate::{
     jobs::{Finished, Job, Jobs, State, Work, gib},
     packs::{self, Pack},
     preset::Preset,
-    system, ui,
+    system,
+    transfer::{self, Control},
+    ui,
 };
 
 impl Launcher {
@@ -45,8 +52,107 @@ impl Launcher {
             .gap(px(24.))
             .child(header)
             .children(self.jobs_section(cx))
+            .children(self.orphans_section(cx))
+            .child(self.folder_section(cx))
             .children(engines)
             .into_any_element()
+    }
+
+    /// The one folder for all models, and moving them there.
+    fn folder_section(&self, cx: &Context<Self>) -> Div {
+        let input = &self.fields.models_folder;
+        let about = match &self.config.models_folder {
+            Some(_) => "With a subfolder for each engine. Leave it empty to not use one",
+            None => "Holds a subfolder for each engine: basalt, ninfer and ninfer-all",
+        };
+        let folder = ui::row(
+            "One folder for all models",
+            Some(about.into()),
+            h_flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(280.))
+                        .child(Input::new(input).aria_label("Folder for all models")),
+                )
+                .child(
+                    Button::new("browse-all-models")
+                        .label("Browse…")
+                        .accessibility_label("Browse for the folder for all models")
+                        .outline()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_folder(None, window, cx, |this, dir, window, cx| {
+                                this.set_models_folder(&dir.to_string_lossy(), window, cx);
+                            });
+                        })),
+                ),
+        );
+        let elsewhere = self.models_elsewhere(cx);
+        let gather = (!elsewhere.is_empty()).then(|| {
+            let bytes = elsewhere.iter().map(|pack| pack.bytes).sum();
+            let title = match elsewhere.len() {
+                1 => "1 file is in another folder".into(),
+                n => format!("{n} files are in other folders"),
+            };
+            ui::row(
+                title,
+                Some(format!("{}. They work from there too", gib(bytes)).into()),
+                Button::new("gather-models")
+                    .label("Move them here")
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(|this, _, window, cx| this.gather_models(window, cx))),
+            )
+        });
+        ui::section(
+            "Folder",
+            None,
+            ui::card(std::iter::once(folder).chain(gather)),
+        )
+    }
+
+    /// Use `text` as the folder for all models, or none if it is empty.
+    pub(super) fn set_models_folder(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let all = (!text.is_empty()).then(|| PathBuf::from(text));
+        if all.as_ref().is_some_and(|dir| !dir.is_absolute()) {
+            let note = r"Give the whole path, such as D:\models.";
+            window.push_notification(Notification::error(note), cx);
+        } else if all != self.config.models_folder {
+            self.set_config(self.config.clone().with_models_folder(all), cx);
+            self.rescan(window, cx);
+        }
+        self.sync(false, window, cx);
+    }
+
+    /// With one folder for all, the files that are not in it yet.
+    fn models_elsewhere(&self, cx: &App) -> Vec<&Pack> {
+        if self.config.models_folder.is_none() {
+            return Vec::new();
+        }
+        let jobs = self.jobs.read(cx);
+        self.packs
+            .iter()
+            .chain(&self.tables)
+            .filter(|p| p.dir != self.config.models_dir(p.engine) && !jobs.is_moving(&p.path()))
+            .collect()
+    }
+
+    fn gather_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let packs: Vec<Pack> = self.models_elsewhere(cx).into_iter().cloned().collect();
+        for pack in packs {
+            let path = pack.path();
+            if !self.is_in_use(&path, window, cx) {
+                let dir = self.config.models_dir(pack.engine);
+                self.jobs.update(cx, |jobs, cx| {
+                    jobs.start(pack.engine, dir, Work::Move(path), cx)
+                });
+            }
+        }
     }
 
     /// The downloads and moves under way, if there are any.
@@ -63,7 +169,7 @@ impl Launcher {
         let dir = self.config.models_dir(engine);
         let about = match system::free_disk_bytes(&dir) {
             Some(free) => format!("{} · {} free", dir.display(), gib(free)),
-            None => format!("{} does not exist yet", dir.display()),
+            None => format!("{} is on a drive that is not there", dir.display()),
         };
         let folder = ui::row(
             "Folder",
@@ -98,7 +204,7 @@ impl Launcher {
         if pack.is_table() {
             about.push("n-gram table, used by the models it fits".into());
         } else {
-            about.push(match self.presets_of(pack).len() {
+            about.push(match self.presets_of(pack).count() {
                 0 => "no presets".into(),
                 1 => "1 preset".into(),
                 n => format!("{n} presets"),
@@ -116,6 +222,16 @@ impl Launcher {
             about.push("needs an n-gram table to run".into());
         }
 
+        let newer = self
+            .model_updates
+            .has_newer(pack)
+            .then(|| self.model_updates.origins.of(pack))
+            .flatten()
+            .map(|origin| origin.wanted.repo.clone());
+        if newer.is_some() {
+            about.push("a newer version is on Hugging Face".into());
+        }
+
         let busy = self.jobs.read(cx).is_moving(&pack.path());
         let button = |id: &'static str, label: &'static str| {
             Button::new((id, ix))
@@ -130,6 +246,11 @@ impl Launcher {
             .children(lacks_table.then(|| {
                 button("find-table", "Find table").on_click(cx.listener(
                     move |this, _, window, cx| this.find_in_hub(engine, "ngram", window, cx),
+                ))
+            }))
+            .children(newer.map(|repo| {
+                button("newer-model", "Newer version").on_click(cx.listener(
+                    move |this, _, window, cx| this.find_in_hub(engine, repo.clone(), window, cx),
                 ))
             }))
             .children((!pack.is_table()).then(|| {
@@ -151,14 +272,12 @@ impl Launcher {
         ui::row(name.clone(), Some(about.join(" · ").into()), actions)
     }
 
-    /// The names of the presets that run `pack`.
-    fn presets_of(&self, pack: &Pack) -> Vec<&str> {
+    /// The presets that run `pack`.
+    fn presets_of(&self, pack: &Pack) -> impl Iterator<Item = &Preset> {
         self.config
             .presets
             .iter()
             .filter(|p| p.engine == pack.engine && p.model == pack.file)
-            .map(|p| p.name.as_str())
-            .collect()
     }
 
     fn add_preset_for(&mut self, pack: &Pack, window: &mut Window, cx: &mut Context<Self>) {
@@ -207,28 +326,68 @@ impl Launcher {
         if self.is_in_use(&pack.path(), window, cx) {
             return;
         }
-        let title = SharedString::from(format!("Delete “{}”?", packs::name(&pack.file)));
-        let presets = self.presets_of(&pack);
-        let affected = match presets.len() {
-            0 => String::new(),
-            _ => format!(" Presets that stop working: {}.", presets.join(", ")),
-        };
-        let description = SharedString::from(format!(
-            "{} is deleted for good, not moved to the Recycle Bin. This frees {}.{affected}",
+        let presets = self.presets_left_without(&pack);
+        let mut about = format!(
+            "{} is deleted for good, not moved to the Recycle Bin. This frees {}.",
             pack.path().display(),
             gib(pack.bytes)
-        ));
+        );
+        about.push_str(match presets.len() {
+            0 => "",
+            1 => " The model belongs to this preset, which is deleted with it:",
+            _ => " The model belongs to these presets, which are deleted with it:",
+        });
+        if self.is_only_table(&pack) {
+            about.push_str(" Models that need this n-gram table stop working.");
+        }
+        let ok = match presets.len() {
+            0 => "Delete".into(),
+            1 => "Delete model and preset".into(),
+            n => format!("Delete model and {n} presets"),
+        };
+        let title = format!("Delete “{}”?", packs::name(&pack.file));
+        let delete = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            view.delete_model(&pack, window, cx);
+        };
+        self.confirm(title, about, presets, ok, delete, window, cx);
+    }
+
+    /// Ask before deleting something, with the presets that go too.
+    #[allow(clippy::too_many_arguments)]
+    fn confirm(
+        &self,
+        title: String,
+        about: String,
+        presets: Vec<Preset>,
+        ok: String,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.entity();
+        let then = Rc::new(then);
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (view, pack) = (view.clone(), pack.clone());
+            let (view, then) = (view.clone(), then.clone());
+            let list =
+                v_flex()
+                    .gap(px(12.))
+                    .child(about.clone())
+                    .children((!presets.is_empty()).then(|| {
+                        v_flex()
+                            .id("presets-to-delete")
+                            .max_h(px(260.))
+                            .overflow_y_scroll()
+                            .child(ui::card(presets.iter().map(preset_row)))
+                    }));
             alert
+                .width(px(480.))
                 .title(title.clone())
-                .description(description.clone())
+                .description(list)
                 .show_cancel(true)
-                .ok_text("Delete")
+                .ok_text(ok.clone())
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
-                    view.update(cx, |view, cx| view.delete_model(&pack, window, cx));
+                    view.update(cx, |view, cx| then(view, window, cx));
                     true
                 })
         });
@@ -240,18 +399,111 @@ impl Launcher {
         if self.is_in_use(&path, window, cx) || self.jobs.read(cx).is_moving(&path) {
             return;
         }
-        if let Err(err) = fs::remove_file(&path) {
-            let note = format!("{} was not deleted: {err}", path.display());
-            window.push_notification(Notification::error(note), cx);
+        let presets = self.presets_left_without(pack);
+        match fs::remove_file(&path) {
+            Ok(()) => self.delete_presets(&presets, window, cx),
+            Err(err) => {
+                let note = format!("{} was not deleted: {err}", path.display());
+                window.push_notification(Notification::error(note), cx);
+            }
         }
         self.forget_empty_folder(pack.engine, &pack.dir, cx);
         self.rescan(window, cx);
         cx.notify();
     }
 
+    fn delete_presets(&mut self, gone: &[Preset], window: &mut Window, cx: &mut Context<Self>) {
+        let config = self.config.clone().without_presets(|p| gone.contains(p));
+        self.set_config(config, cx);
+        self.sync(true, window, cx);
+    }
+
+    /// The presets that have no model once `pack` is deleted: none, if another
+    /// folder has the same file.
+    fn presets_left_without(&self, pack: &Pack) -> Vec<Preset> {
+        let same = |p: &&Pack| p.engine == pack.engine && p.file == pack.file;
+        if self.packs.iter().filter(same).count() > 1 {
+            return Vec::new();
+        }
+        self.presets_of(pack).cloned().collect()
+    }
+
+    /// Whether `pack` is an n-gram table that some model here has no other for.
+    fn is_only_table(&self, pack: &Pack) -> bool {
+        let fits = |table: &Pack, model: &Pack| {
+            table.engine == model.engine && packs::table_fits(&table.file, &model.file)
+        };
+        self.packs.iter().any(|model| {
+            packs::needs_table(model.engine, &model.file)
+                && fits(pack, model)
+                && self.tables.iter().filter(|t| fits(t, model)).count() == 1
+        })
+    }
+
+    pub(super) fn has_model(&self, preset: &Preset) -> bool {
+        self.packs
+            .iter()
+            .any(|p| p.engine == preset.engine && p.file == preset.model)
+    }
+
+    /// The presets whose model is gone. Not those of an engine with a folder
+    /// that is not there now, such as on a drive that is unplugged.
+    fn orphans(&self) -> Vec<Preset> {
+        let all_there = Engine::ALL.map(|engine| {
+            let dirs = self.config.model_dirs(engine);
+            (engine, dirs.iter().all(|dir| dir.is_dir()))
+        });
+        self.config
+            .presets
+            .iter()
+            .filter(|p| !p.model.is_empty() && !self.has_model(p))
+            .filter(|p| all_there.contains(&(p.engine, true)))
+            .cloned()
+            .collect()
+    }
+
+    /// The presets to clean up, if there are any.
+    fn orphans_section(&self, cx: &Context<Self>) -> Option<Div> {
+        let orphans = self.orphans();
+        let title = match orphans.len() {
+            0 => return None,
+            1 => "1 preset has lost its model".into(),
+            n => format!("{n} presets have lost their model"),
+        };
+        let names: Vec<_> = orphans.iter().map(|p| p.name.as_str()).collect();
+        let row = ui::row(
+            title,
+            Some(names.join(", ").into()),
+            Button::new("delete-orphans")
+                .label("Clean up…")
+                .accessibility_label("Clean up presets without a model")
+                .outline()
+                .small()
+                .on_click(cx.listener(|this, _, window, cx| this.confirm_clean_up(window, cx))),
+        );
+        Some(ui::section("Presets", None, ui::card([row])))
+    }
+
+    fn confirm_clean_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let gone = self.orphans();
+        let (title, ok) = match gone.len() {
+            1 => ("Delete this preset?".into(), "Delete preset".into()),
+            n => (
+                format!("Delete these {n} presets?"),
+                format!("Delete {n} presets"),
+            ),
+        };
+        let about = "Their model files are no longer in the models folders.".into();
+        let presets = gone.clone();
+        let delete = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            view.delete_presets(&gone, window, cx);
+        };
+        self.confirm(title, about, presets, ok, delete, window, cx);
+    }
+
     /// Stop looking in a folder that models were moved to once none are left.
     fn forget_empty_folder(&mut self, engine: Engine, dir: &Path, cx: &mut Context<Self>) {
-        if dir.is_dir() && packs::scan(engine, dir).is_empty() {
+        if dir.is_dir() && !packs::in_use(engine, dir) {
             self.set_config(self.config.clone().without_model_folder(engine, dir), cx);
         }
     }
@@ -265,28 +517,55 @@ impl Launcher {
     ) {
         if let Some(from) = match &done.work {
             Work::Move(from) => from.parent(),
-            Work::Download(_) => None,
+            Work::Download(_) | Work::Install { .. } => None,
         } {
+            let own = self.config.models_dir(done.engine);
+            if done.engine == Engine::Basalt && done.dir == own {
+                // Its token totals come along; without any there is nothing to do.
+                let totals = from.join(packs::totals_file(&done.file));
+                let _ = transfer::relocate(&totals, &own, &Control::default());
+            }
             self.forget_empty_folder(done.engine, from, cx);
         }
         self.rescan(window, cx);
-        let name = packs::name(&done.file);
+        match &done.work {
+            Work::Install { version, .. } => {
+                self.on_engine_installed(done.engine, version, window, cx)
+            }
+            Work::Download(wanted) => self.on_model_downloaded(done.engine, wanted.clone(), cx),
+            Work::Move(_) => {}
+        }
+        let name = work_name(&done.work, &done.file);
         let what = match done.work {
+            Work::Install { .. } => format!("{name} is installed and used from the next start"),
             Work::Download(_) => format!("{name} is downloaded"),
             Work::Move(_) => format!("{name} is now in {}", done.dir.display()),
         };
         if window.is_window_active() {
             window.push_notification(Notification::success(what), cx);
         } else {
-            notify("job", what, "It is on the Models page.", cx);
+            let page = match done.work {
+                Work::Install { .. } => "It is on the Engines page.",
+                _ => "It is on the Models page.",
+            };
+            notify("job", what, page, cx);
         }
     }
+}
+
+/// A preset in the list of those to delete.
+fn preset_row(preset: &Preset) -> AnyElement {
+    ui::row(
+        preset.name.clone(),
+        Some(preset.summary().into()),
+        ui::engine_tag(preset.engine),
+    )
 }
 
 fn job_row(job: &Job, cx: &Context<Launcher>) -> AnyElement {
     let id = job.id;
     let is_move = matches!(job.work, Work::Move(_));
-    let name = packs::name(&job.file).to_string();
+    let name = work_name(&job.work, &job.file).to_string();
     let button = |key: &'static str, label: &'static str| {
         Button::new((key, id))
             .label(label)
@@ -295,10 +574,17 @@ fn job_row(job: &Job, cx: &Context<Launcher>) -> AnyElement {
             .small()
     };
     let stop = if is_move { "Cancel" } else { "Pause" };
-    let buttons = if job.is_active() {
+    let buttons = if job.state == State::Waiting {
+        vec![
+            button("drop-job", "Cancel").on_click(cx.listener(move |this, _, _, cx| {
+                // Only a download leaves files that could fail to be deleted.
+                let _ = this.jobs.update(cx, |jobs, cx| jobs.discard(id, cx));
+            })),
+        ]
+    } else if job.is_active() {
         vec![
             button("stop-job", stop)
-                .disabled(job.state == State::Stopping)
+                .disabled(job.state == State::Stopping || job.is_setting_up())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.jobs.update(cx, |jobs, cx| jobs.stop(id, cx))
                 })),
@@ -339,16 +625,26 @@ fn job_row(job: &Job, cx: &Context<Launcher>) -> AnyElement {
         .into_any_element()
 }
 
+/// An engine's name is not a file's, whose end would be cut off.
+fn work_name<'a>(work: &Work, file: &'a str) -> &'a str {
+    match work {
+        Work::Install { .. } => file,
+        _ => packs::name(file),
+    }
+}
+
 fn progress_text(job: &Job) -> String {
     let amount = format!("{} of {}", gib(job.done()), gib(job.bytes));
     match &job.state {
         State::Failed(why) => why.clone(),
+        State::Waiting => format!("Waiting to move · {}", gib(job.bytes)),
         State::Paused => format!("Paused · {amount}"),
         State::Stopping => format!("Stopping · {amount}"),
+        State::Running if job.is_setting_up() => "Unpacking and setting up".into(),
         State::Running if job.is_checking() => "Checking that it arrived intact".into(),
         State::Running => {
             let verb = match job.work {
-                Work::Download(_) => "Downloading",
+                Work::Download(_) | Work::Install { .. } => "Downloading",
                 Work::Move(_) => "Moving",
             };
             let speed = job

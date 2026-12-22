@@ -13,7 +13,7 @@ use gpui_kit::{Context, EventEmitter, Task};
 use crate::{
     config::Config,
     engine::Engine,
-    hub, launch, system,
+    engines, hub, launch, system,
     transfer::{self, Control, End, Permanent, Wanted},
 };
 
@@ -21,17 +21,24 @@ const POLL: Duration = Duration::from_millis(500);
 /// Before the first new try after a dropped connection; later ones wait longer.
 const PAUSE: Duration = Duration::from_millis(500);
 /// Left free on the drive, as Windows does badly without any.
-const SPARE_BYTES: u64 = 1 << 30;
+pub const SPARE_BYTES: u64 = 1 << 30;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Work {
     Download(Wanted),
     /// The file to move.
     Move(PathBuf),
+    /// A version of an engine to install.
+    Install {
+        version: String,
+        archive: Wanted,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
+    /// A move, while another one is under way: disks are slower at two.
+    Waiting,
     Running,
     /// Told to stop, which takes effect with the next bytes.
     Stopping,
@@ -61,6 +68,10 @@ impl Job {
 
     pub fn is_checking(&self) -> bool {
         self.control.checking.load(Relaxed)
+    }
+
+    pub fn is_setting_up(&self) -> bool {
+        self.control.setting_up.load(Relaxed)
     }
 
     pub fn is_active(&self) -> bool {
@@ -97,14 +108,11 @@ impl Jobs {
             next_id: 0,
         };
         for engine in Engine::ALL {
-            let dir = config.models_dir(engine);
-            for (wanted, have) in transfer::unfinished(&dir) {
-                let ix = jobs.add(engine, dir.clone(), Work::Download(wanted));
-                jobs.jobs[ix].control.done.store(have, Relaxed);
-            }
-            // Only copies cut short can be in the others.
-            for dir in &config.model_dirs(engine)[1..] {
-                transfer::unfinished(dir);
+            for dir in config.model_dirs(engine) {
+                for (wanted, have) in transfer::unfinished(&dir) {
+                    let ix = jobs.add(engine, dir.clone(), Work::Download(wanted));
+                    jobs.jobs[ix].control.done.store(have, Relaxed);
+                }
             }
         }
         jobs
@@ -114,11 +122,18 @@ impl Jobs {
         &self.jobs
     }
 
-    /// Whether the file at `path` is being moved away.
+    /// Whether the file at `path` is being moved away, or about to be.
     pub fn is_moving(&self, path: &Path) -> bool {
-        self.jobs
-            .iter()
-            .any(|job| job.is_active() && matches!(&job.work, Work::Move(from) if from == path))
+        self.jobs.iter().any(|job| {
+            (job.is_active() || job.state == State::Waiting)
+                && matches!(&job.work, Work::Move(from) if from == path)
+        })
+    }
+
+    /// Whether a version of `engine` is being installed, or could be resumed.
+    pub fn installs(&self, engine: Engine) -> bool {
+        let mut jobs = self.jobs.iter();
+        jobs.any(|job| job.engine == engine && matches!(job.work, Work::Install { .. }))
     }
 
     pub fn download_of(&self, wanted: &Wanted) -> Option<&Job> {
@@ -130,6 +145,9 @@ impl Jobs {
     fn add(&mut self, engine: Engine, dir: PathBuf, work: Work) -> usize {
         let (file, bytes) = match &work {
             Work::Download(wanted) => (wanted.file.clone(), wanted.bytes),
+            Work::Install { version, archive } => {
+                (format!("{} {version}", engine.name()), archive.bytes)
+            }
             Work::Move(from) => (
                 from.file_name()
                     .unwrap_or_default()
@@ -156,12 +174,30 @@ impl Jobs {
 
     pub fn start(&mut self, engine: Engine, dir: PathBuf, work: Work, cx: &mut Context<Self>) {
         let ix = self.add(engine, dir, work);
-        self.run(ix, cx);
+        self.run_or_wait(ix, cx);
+    }
+
+    fn run_or_wait(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let is_move = |job: &Job| matches!(job.work, Work::Move(_));
+        let busy = self.jobs.iter().any(|job| job.is_active() && is_move(job));
+        if busy && is_move(&self.jobs[ix]) {
+            self.jobs[ix].state = State::Waiting;
+            cx.notify();
+        } else {
+            self.run(ix, cx);
+        }
+    }
+
+    fn run_next_waiting(&mut self, cx: &mut Context<Self>) {
+        let next = self.jobs.iter().position(|j| j.state == State::Waiting);
+        if let Some(ix) = next {
+            self.run_or_wait(ix, cx);
+        }
     }
 
     pub fn resume(&mut self, id: usize, cx: &mut Context<Self>) {
         if let Some(ix) = self.position(id).filter(|ix| !self.jobs[*ix].is_active()) {
-            self.run(ix, cx);
+            self.run_or_wait(ix, cx);
         }
     }
 
@@ -182,7 +218,11 @@ impl Jobs {
         let Some(ix) = self.position(id).filter(|ix| !self.jobs[*ix].is_active()) else {
             return Ok(());
         };
-        if let Work::Download(wanted) = &self.jobs[ix].work {
+        if let Work::Download(wanted)
+        | Work::Install {
+            archive: wanted, ..
+        } = &self.jobs[ix].work
+        {
             transfer::discard(wanted, &self.jobs[ix].dir)?;
         }
         self.jobs.remove(ix);
@@ -241,6 +281,7 @@ impl Jobs {
         job._watch = None;
         job.speed = None;
         job.control.checking.store(false, Relaxed);
+        job.control.setting_up.store(false, Relaxed);
         match (end, &job.work) {
             (Ok(End::Finished), _) => {
                 let job = self.jobs.remove(ix);
@@ -251,12 +292,15 @@ impl Jobs {
                     dir: job.dir,
                 });
             }
-            (Ok(End::Stopped), Work::Download(_)) => job.state = State::Paused,
+            (Ok(End::Stopped), Work::Download(_) | Work::Install { .. }) => {
+                job.state = State::Paused
+            }
             (Ok(End::Stopped), Work::Move(_)) => {
                 self.jobs.remove(ix);
             }
             (Err(err), _) => job.state = State::Failed(format!("{err:#}")),
         }
+        self.run_next_waiting(cx);
         cx.notify();
     }
 }
@@ -281,7 +325,7 @@ fn carry_out(
     bytes: u64,
     control: &Control,
 ) -> Result<End> {
-    let has_room = || -> Result<()> {
+    let has_room = |bytes: u64| -> Result<()> {
         let needed = bytes.saturating_sub(control.done.load(Relaxed)) + SPARE_BYTES;
         std::fs::create_dir_all(dir)?;
         if let Some(free) = system::free_disk_bytes(dir) {
@@ -296,16 +340,22 @@ fn carry_out(
         Ok(())
     };
     match work {
+        Work::Install { version, archive } => {
+            // The archive, and what is in it.
+            has_room(bytes * 5)?;
+            engines::install(engine, version, archive, control, PAUSE)
+        }
         Work::Download(wanted) => {
-            has_room()?;
+            has_room(bytes)?;
             if control.done.load(Relaxed) == 0 {
                 check_format(engine, wanted)?;
             }
             transfer::download(wanted, dir, control, |from| hub::open(wanted, from), PAUSE)
         }
         Work::Move(from) => {
+            std::fs::create_dir_all(dir)?;
             if !system::same_drive(from, dir) {
-                has_room()?;
+                has_room(bytes)?;
             }
             transfer::relocate(from, dir, control)
         }

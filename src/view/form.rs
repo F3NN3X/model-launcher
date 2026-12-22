@@ -28,11 +28,16 @@ pub(super) struct Fields {
     pub vision: Entity<Options>,
     pub ram_cap: Entity<InputState>,
     pub parallel: Entity<InputState>,
+    pub extra_options: Entity<InputState>,
     pub basalt_dir: Entity<InputState>,
     pub basalt_models_dir: Entity<InputState>,
+    /// Used on Enter or when left, since half a path is another folder.
+    pub models_folder: Entity<InputState>,
     pub ninfer_dir: Entity<InputState>,
     pub ninfer_all_dir: Entity<InputState>,
     pub port: Entity<InputState>,
+    /// Only for typing a new one; a saved token is never shown.
+    pub token: Entity<InputState>,
     /// The engine whose choices the selects list.
     engine: Engine,
 }
@@ -77,6 +82,12 @@ impl Fields {
                 let parallel = (1..=64).contains(&n).then_some(n)?;
                 Some(c.with_preset(|p| Preset { parallel, ..p }))
             }),
+            extra_options: form.text(|c, s| {
+                c.with_preset(|p| Preset {
+                    extra_options: s.into(),
+                    ..p
+                })
+            }),
             basalt_dir: form.text(|c, s| Config {
                 basalt_dir: s.trim().into(),
                 ..c
@@ -85,6 +96,7 @@ impl Fields {
                 basalt_models_dir: s.trim().into(),
                 ..c
             }),
+            models_folder: form.models_folder(),
             ninfer_dir: form.text(|c, s| Config {
                 ninfer_dir: s.trim().into(),
                 ..c
@@ -97,6 +109,7 @@ impl Fields {
                 let port = u16::try_from(n).ok().filter(|port| *port > 0)?;
                 Some(Config { port, ..c })
             }),
+            token: form.token(),
             engine,
         };
         (fields, subs)
@@ -148,6 +161,43 @@ impl Form<'_, '_> {
                 let options = T::options(this.fields.engine);
                 if let Some(choice) = ix.and_then(|ix| options.get(ix)) {
                     this.edit(cx, |p| apply(p, *choice));
+                }
+            },
+        );
+        self.subs.push(sub);
+        state
+    }
+
+    fn token(&mut self) -> Entity<InputState> {
+        let window = &mut *self.window;
+        let state = self
+            .cx
+            .new(|cx| InputState::new(window, cx).masked(true).placeholder("hf_…"));
+        let sub = self.cx.subscribe_in(
+            &state,
+            self.window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_token(window, cx);
+                }
+            },
+        );
+        self.subs.push(sub);
+        state
+    }
+
+    fn models_folder(&mut self) -> Entity<InputState> {
+        let window = &mut *self.window;
+        let state = self
+            .cx
+            .new(|cx| InputState::new(window, cx).placeholder("Each engine has its own"));
+        let sub = self.cx.subscribe_in(
+            &state,
+            self.window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let text = state.read(cx).value().trim().to_string();
+                    this.set_models_folder(&text, window, cx);
                 }
             },
         );
@@ -226,6 +276,7 @@ impl Launcher {
             relist::<Drafter>(&f.drafter, p.engine, window, cx);
         }
         set_text(&f.name, &p.name, force, window, cx);
+        set_text(&f.extra_options, &p.extra_options, force, window, cx);
         set_number(&f.ram_cap, p.ram_cap_gib, force, window, cx);
         set_number(&f.parallel, p.parallel, force, window, cx);
         for (field, dir) in [
@@ -236,6 +287,8 @@ impl Launcher {
         ] {
             set_text(field, &dir.to_string_lossy(), force, window, cx);
         }
+        let all = c.models_folder.clone().unwrap_or_default();
+        set_text(&f.models_folder, &all.to_string_lossy(), force, window, cx);
         set_number(&f.port, c.port.into(), force, window, cx);
         let model_ix = self
             .packs

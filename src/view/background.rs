@@ -94,7 +94,9 @@ pub fn open(opening: Opening, cx: &mut App) {
             window.update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| match action {
                     Some(action) => view.act(action, window, cx),
-                    None if opening.start || view.config.start_server => view.start(window, cx),
+                    None if opening.start || view.config.start_server => {
+                        view.start(window, cx);
+                    }
                     None => {}
                 })
             })
@@ -113,7 +115,9 @@ impl Launcher {
     fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::Open => bring_back(window),
-            Action::Start if self.server.read(cx).launch().is_none() => self.start(window, cx),
+            Action::Start if self.server.read(cx).launch().is_none() => {
+                self.start(window, cx);
+            }
             Action::Start => {}
             Action::Stop => self.server.update(cx, |server, cx| server.stop(cx)),
             Action::Run(ix) => {
@@ -168,6 +172,17 @@ impl Launcher {
             }
             self.seen_status = status;
             self.update_tray(cx);
+            self.sync_sharing(cx);
+            self.go_on_with_test(window, cx);
+        }
+        if let Some(why) = server.update(cx, |server, _| server.take_crash()) {
+            let what = "The server ended and is starting again";
+            if window.is_window_active() {
+                let note = Notification::warning(format!("{what}. {why}"));
+                window.push_notification(note, cx);
+            } else {
+                notify("server", what, why, cx);
+            }
         }
         cx.notify();
     }

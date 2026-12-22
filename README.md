@@ -5,7 +5,7 @@ pointed at them. Pick a preset, press *Start server*, and any app that speaks
 the OpenAI or Anthropic API can use the model at `http://127.0.0.1:8081/v1`,
 always under the name `qwen-local`.
 
-It starts servers you have installed yourself:
+It installs and updates the servers for you, or uses copies you have:
 
 - [Basalt](https://github.com/jesdga95/basalt), for `.basalt` models
 - [ninfer-windows](https://github.com/natpate/ninfer-windows), for `.ninfer`
@@ -17,9 +17,20 @@ The defaults were measured on an RTX 5090 with 64 GB of RAM. The UI is
 [gpui](https://github.com/zed-industries/zed) with
 [GPUI Kit](https://github.com/longbridge/gpui-kit).
 
+## Install
+
+Get the `-setup.exe` of the newest
+[release](https://github.com/F3NN3X/model-launcher/releases), if there is one yet,
+or [build it](#build). It installs for you alone and needs no administrator
+rights. It is not signed, so Windows may warn about it the first time.
+
+The app looks for a newer version of itself when it starts. *Settings* offers to
+install it, which stops a running server first.
+
 ## Using it
 
-First set the engines' folders in *Settings*. Then choose a model in a preset.
+First install an engine on the *Engines* page, or set the folder of your own copy
+in *Settings*. Then get a model on the *Models* page and choose it in a preset.
 
 - **Presets** hold a model and its settings, such as context, KV cache, drafting
   and vision. The settings shown depend on the model's engine. Changes are saved
@@ -32,6 +43,11 @@ First set the engines' folders in *Settings*. Then choose a model in a preset.
   changing the running one offers *Restart to apply*.
 - **Stop** presses Ctrl+C for the engine, so it can finish its work. It is ended
   by force after 30 seconds, or at once while it still loads.
+- **After a crash** a server that had been working is started again, once. If it
+  ends again within ten minutes, it stays off and the bar says why.
+- **Test speed** on a preset has the model read a long prompt and write a long
+  answer. The result is kept with the preset, and shown beside those of the
+  others. The test is the same for all, so the numbers can be compared.
 - **Unload when idle** (Basalt) frees the video memory after a while without
   requests. The next request waits while the model loads again.
 - **The bar below** shows the speed while a model answers, the video memory of
@@ -49,19 +65,61 @@ Only one copy runs at a time; starting it again shows the first one's window.
 | `--start` | Starts the preset selected last, also in a copy that already runs |
 | `--hidden` | Opens in the tray, as *Start with Windows* does |
 
+## Engines
+
+The *Engines* page shows the version in use and the newest one. *Install* and
+*Update* load the maker's release from GitHub, check its SHA-256 and unpack it in
+`%LOCALAPPDATA%\ModelLauncher\engines`. Each version has a folder of its own, so a
+running server is not touched. The new version is used from the next start, and
+the one before is kept to go back to.
+
+- Basalt also gets its Python environment, made with
+  [uv](https://docs.astral.sh/uv/). Without uv on the `PATH`, the app loads its own.
+- Basalt needs cuBLAS from NVIDIA's CUDA 13 toolkit, which is not installed for
+  you. *Check this PC* says if it, or anything else, is missing.
+- NInfer-all has several builds; the one for your card is picked.
+- *Extra options* in a preset are added to the engine's command, for anything the
+  app has no setting for.
+
 ## Models
 
 The *Models* page lists the model files with their size and presets. *New preset*
 makes one with the defaults of the model's engine.
 
-- **Get models** searches [Hugging Face](https://huggingface.co) for models made
-  for an engine, most downloaded first. Files go to that engine's models folder.
+- **One folder for all models** can take the place of the engines' own. It has the
+  subfolders `basalt`, `ninfer` and `ninfer-all`. *Move them here* then moves the
+  models there are; until then they are used from where they were.
+- **Get models** lists the models on [Hugging Face](https://huggingface.co) made for
+  an engine. Order them by likes, downloads or date, and show only abliterated
+  ones, those with an ability, or new ones. This goes by their names and tags.
+  Files go to that engine's models folder.
+- **Download** on a row loads the model, or shows the files if there are several.
+- A few models need access from their makers. For those, add a
+  [Hugging Face token](https://huggingface.co/settings/tokens) that may read in
+  *Settings*, and ask for access on the model's web page. The token is kept in
+  Windows' Credential Manager and only sent to huggingface.co. Without one,
+  everything else works.
+- **The colours** say how a model runs on this PC: green works, orange might work
+  and red does not. *Files* gives the reason. They are worked out from the size of
+  the files, the card, the RAM and what the engine can keep in RAM, so they are an
+  estimate. A model of a kind the engine does not know can still fail.
+- ninfer files come in several formats, which only their first bytes tell. The app
+  reads those of the models in view, and marks a file that the engine does not
+  load in red.
+- *Newer version* appears on a model when its maker has replaced the file on
+  Hugging Face. The app knows where it downloaded a model from, and recognises
+  others by name and size once they were listed under *Get models*.
+- Hugging Face allows 500 requests in five minutes and gives sizes one model at a
+  time. Showing only what works checks every model, which can take some minutes
+  the first time. The sizes are kept.
 - A download can be paused, and carries on after the connection or the app was
   gone. The file only gets its name once its SHA-256 is right; until then it is
   in `.model-launcher` inside the models folder.
 - **Move** takes a model to any folder, also on another drive. Its presets keep
   working. The original is deleted once the copy is complete.
-- **Delete** removes the file for good, not to the Recycle Bin.
+- **Delete** removes the file for good, not to the Recycle Bin, and the presets
+  that run it. It lists those first. *Clean up* does the same for presets whose
+  model was deleted in another way.
 - A file the running server uses can be neither moved nor deleted.
 - Qwen4 on NInfer-all needs an n-gram table in a file of its own. *Find table*
   searches for one; with several, the largest one that fits the model is used.
@@ -74,6 +132,9 @@ so a few may be listed under the wrong one.
 Some settings give way to others. A context of 1,048,576 always uses the nvfp4 KV
 cache, and so does bf16 above 150,000 tokens, because nothing larger fits on a
 32 GB card.
+
+*Export* writes all presets to a file and *Import* adds those of one. Look at the
+extra options of presets from someone else, as they go into the engine's command.
 
 Settings live in `%LOCALAPPDATA%\ModelLauncher\config.toml`. A file that cannot
 be read is never written over; the window says what is wrong with it.
@@ -98,10 +159,23 @@ the file is touched. The first change leaves a copy beside it, ending in
 
 - Zed asks for a key for the address once. Any text works.
 - OpenCode reads its settings when it starts, so restart it after a change.
-- For Claude Code, set `ANTHROPIC_BASE_URL` to `http://127.0.0.1:8081`,
-  `ANTHROPIC_AUTH_TOKEN` to any text and `ANTHROPIC_MODEL` to `qwen-local`.
 
-The server only listens on this computer and asks for no key.
+**Claude Code** opens on the model from the *Apps* page, in a folder you choose.
+Only that window uses it; your own login and settings stay as they are.
+
+## Other devices
+
+The engines only listen on this computer and ask for no key. *Let other devices
+use the model* in *Settings* opens a second port, one above the server's, for
+phones and computers in your network:
+
+- They need the key shown there, as `Authorization: Bearer …` or `x-api-key`. It
+  is kept in Windows' Credential Manager. *New key* shuts out all that have the
+  old one.
+- Only the addresses under `/v1/` are passed on, not the engine's page or
+  controls. Requests cannot name files on this computer.
+- The connection is **not encrypted**. Use it at home, not in networks you do not
+  trust, and do not open the port to the internet.
 
 ## Build
 
@@ -112,6 +186,11 @@ $env:RUSTC_WRAPPER = ''   # sccache fails on gpui-component (os error 206)
 cargo build --release     # target\release\model-launcher.exe
 cargo test
 ```
+
+A tag such as `v0.2.0`, with the same version in `Cargo.toml`, has GitHub test,
+build and publish the installer. To build that yourself, use
+[Inno Setup](https://jrsoftware.org/isinfo.php):
+`iscc /DVersion=0.1.0 installer\setup.iss`.
 
 To click through and screenshot a debug build from a script, use the kit's
 driver, which reads one command per line:
@@ -131,12 +210,21 @@ runs beside a normal copy.
 | --- | --- |
 | `src/engine.rs` | The engines |
 | `src/preset.rs` | A preset and the choices for each setting, with their texts |
+| `src/engines.rs` | Installs and updates engines |
 | `src/packs.rs` | Finds models; names and abilities of the known ones |
 | `src/hub.rs` | Searches Hugging Face and reads files from it |
+| `src/secrets.rs` | The Hugging Face token and the key for other devices |
+| `src/origins.rs` | Where models came from, to find newer versions |
+| `src/fit.rs` | Whether a model runs on this PC |
 | `src/transfer.rs`, `src/jobs.rs` | Downloads and moves, and the list of them |
 | `src/launch.rs` | Builds an engine's command and checks it can run |
 | `src/process.rs` | Runs it in a job object, reads its output, stops it |
 | `src/server.rs` | The server's status, speed, log and lifecycle |
+| `src/bench.rs` | The speed test |
+| `src/gate.rs` | Lets other devices in, with the key |
+| `src/claude.rs` | Opens Claude Code on the model |
+| `src/preset_file.rs` | Presets in a file of their own |
+| `src/updates.rs`, `installer/` | Newer versions of the app, and its installer |
 | `src/apps.rs` | The `local` entry in other apps' settings |
 | `src/config.rs`, `src/files.rs` | The settings file, folders and safe writing |
 | `src/tray.rs`, `src/instance.rs`, `src/startup.rs` | Tray, single copy, autostart |

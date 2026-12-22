@@ -26,11 +26,16 @@ impl Launcher {
                     running.preset == preset.name
                         && running.same_server(&Launch::new(&self.config, preset))
                 });
-                let detail = format!(
-                    "{} · {}",
-                    preset.context.label(),
-                    preset.effective_kv().label()
-                );
+                let lost = !preset.model.is_empty() && !self.has_model(preset);
+                let detail = if lost {
+                    "Model is missing".into()
+                } else {
+                    format!(
+                        "{} · {}",
+                        preset.context.label(),
+                        preset.effective_kv().label()
+                    )
+                };
                 let engine = preset.engine;
                 let spoken = format!("{}, {}, {detail}", preset.name, engine.name());
                 ui::pressable(("preset", ix), spoken)
@@ -62,7 +67,11 @@ impl Launcher {
                             )
                             .child(
                                 ui::text(div(), ui::CAPTION)
-                                    .text_color(ui::color::text_muted())
+                                    .text_color(if lost {
+                                        ui::color::negative()
+                                    } else {
+                                        ui::color::text_muted()
+                                    })
                                     .child(detail),
                             ),
                     )
@@ -124,7 +133,22 @@ impl Launcher {
                             "Models",
                             matches!(self.page, Page::Models | Page::Hub),
                         )
+                        .when(self.has_model_updates(), |el| {
+                            el.child(ui::tag("Update", ui::color::accent()))
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.show(Page::Models, cx))),
+                    )
+                    .child(
+                        ui::nav_row(
+                            "nav-engines",
+                            IconName::RefreshCw,
+                            "Engines",
+                            self.page == Page::Engines,
+                        )
+                        .when(self.has_engine_updates(), |el| {
+                            el.child(ui::tag("Update", ui::color::accent()))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.show(Page::Engines, cx))),
                     )
                     .child(
                         ui::nav_row("nav-apps", IconName::Globe, "Apps", self.page == Page::Apps)
@@ -137,6 +161,9 @@ impl Launcher {
                             "Settings",
                             self.page == Page::Settings,
                         )
+                        .when(self.has_app_update(), |el| {
+                            el.child(ui::tag("Update", ui::color::accent()))
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.show(Page::Settings, cx))),
                     ),
             )

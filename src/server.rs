@@ -22,6 +22,10 @@ const LOG_LINES: usize = 5_000;
 const POLL: Duration = Duration::from_secs(1);
 /// Closing the engine takes a few seconds; after this it is ended by force.
 const STOP_LIMIT: Duration = Duration::from_secs(30);
+/// A server that ends by itself again this soon is not started another time.
+const STEADY: Duration = Duration::from_secs(600);
+/// The log line between a server that ended and the one in its place.
+const AGAIN: &str = "[launcher] starting it again";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -47,6 +51,10 @@ struct Running {
     launch: Launch,
     process: Process,
     then: Then,
+    /// It has answered, so its settings work.
+    was_ready: bool,
+    /// It was started in place of one that ended by itself then.
+    after_crash: Option<Instant>,
     _health: Task<()>,
     _stop_limit: Option<Task<()>>,
 }
@@ -56,6 +64,8 @@ pub struct Server {
     running: Option<Running>,
     /// Tokens written per second, and when that was measured.
     speed: Option<(f32, Instant)>,
+    /// Why the last one ended, once it is started again.
+    crash: Option<String>,
     log: VecDeque<SharedString>,
     /// The log's scroll position; it follows the end until scrolled up.
     log_list: ListState,
@@ -69,6 +79,7 @@ impl Server {
             status: Status::Stopped,
             running: None,
             speed: None,
+            crash: None,
             log: VecDeque::new(),
             log_list,
         }
@@ -115,12 +126,20 @@ impl Server {
         cx.notify();
     }
 
+    /// Why the server had to be started again; told once.
+    pub fn take_crash(&mut self) -> Option<String> {
+        self.crash.take()
+    }
+
     pub fn start(&mut self, launch: Launch, cx: &mut Context<Self>) {
-        if self.running.is_some() {
-            return;
+        if self.running.is_none() {
+            self.clear_log();
+            self.spawn(launch, None, cx);
         }
+    }
+
+    fn spawn(&mut self, launch: Launch, after_crash: Option<Instant>, cx: &mut Context<Self>) {
         let name = launch.engine.name();
-        self.clear_log();
         self.push_line(launch.command_line());
         let (events, received) = async_channel::unbounded();
         let process = match Process::spawn(&launch, events) {
@@ -152,6 +171,8 @@ impl Server {
             launch,
             process,
             then: Then::Nothing,
+            was_ready: false,
+            after_crash,
             _stop_limit: None,
         });
         cx.notify();
@@ -225,12 +246,18 @@ impl Server {
             return;
         };
         self.speed = None;
-        let asked = self.status == Status::Stopping;
-        self.status = if asked {
-            Status::Stopped
+        if self.status == Status::Stopping {
+            self.status = Status::Stopped;
         } else {
-            Status::Failed(self.exit_reason(running.launch.engine, code).into())
-        };
+            let why = self.exit_reason(running.launch.engine, code, running.was_ready);
+            if may_restart(running.was_ready, running.after_crash) {
+                self.push_line(format!("[launcher] {why}"));
+                self.push_line(AGAIN.into());
+                self.crash = Some(why);
+                return self.spawn(running.launch, Some(Instant::now()), cx);
+            }
+            self.status = Status::Failed(why.into());
+        }
         match running.then {
             Then::Nothing => {}
             Then::Start(launch) => self.start(launch, cx),
@@ -238,20 +265,26 @@ impl Server {
         }
     }
 
-    /// The engine's own last error if it printed one, else the exit code.
-    fn exit_reason(&self, engine: Engine, code: Option<i32>) -> String {
+    /// The engine's own last error if it printed one, else the exit code. One that
+    /// has worked may have printed it for a request that has nothing to do with it.
+    fn exit_reason(&self, engine: Engine, code: Option<i32>, was_ready: bool) -> String {
         let name = engine.name();
-        let error = self.log.iter().rev().find_map(|line| {
+        // Not one from a server before this one.
+        let own = self.log.iter().rev().take_while(|line| *line != AGAIN);
+        let error = own.into_iter().find_map(|line| {
             let (_, error) = line
                 .split_once("error: ")
                 .or_else(|| line.split_once(" FATAL "))
                 .or_else(|| line.split_once(" ERROR "))?;
             Some(error.trim()).filter(|error| !error.is_empty())
         });
-        match (error, code) {
-            (Some(error), _) => format!("{name} stopped: {error}"),
-            (_, Some(code)) => format!("{name} stopped by itself (exit code {code})"),
-            (_, None) => format!("{name} stopped by itself"),
+        let code = code.map_or(String::new(), |code| format!(" (exit code {code})"));
+        match error {
+            Some(error) if was_ready => {
+                format!("{name} stopped by itself{code}. Its last error was: {error}")
+            }
+            Some(error) => format!("{name} stopped: {error}"),
+            None => format!("{name} stopped by itself{code}"),
         }
     }
 
@@ -266,6 +299,9 @@ impl Server {
         }
         if let Some(health) = health {
             self.status = next_status(&self.status, &health);
+            if let Some(running) = &mut self.running {
+                running.was_ready |= self.status == Status::Ready;
+            }
         }
         if before != (self.status.clone(), self.speed()) {
             cx.notify();
@@ -287,6 +323,12 @@ impl Server {
         self.log.push_back(line.into());
         self.log_list.splice(end..end, 1);
     }
+}
+
+/// Whether a server that ended by itself is started again: only one that has
+/// worked, and not over and over.
+fn may_restart(was_ready: bool, after_crash: Option<Instant>) -> bool {
+    was_ready && after_crash.is_none_or(|at| at.elapsed() > STEADY)
 }
 
 /// Where a server that answered with `health` stands.
@@ -425,7 +467,7 @@ mod tests {
     #[test]
     fn a_failure_quotes_the_engines_error() {
         let mut server = Server::new();
-        let reason = |server: &Server, engine| server.exit_reason(engine, Some(2));
+        let reason = |server: &Server, engine| server.exit_reason(engine, Some(2), false);
         assert!(reason(&server, Engine::Basalt).contains("exit code 2"));
         server.push_line("[server] error: not enough VRAM".into());
         server.push_line("[server] stopped".into());
@@ -439,6 +481,21 @@ mod tests {
             reason(&server, Engine::Ninfer),
             "ninfer stopped: out of memory"
         );
+    }
+
+    #[test]
+    fn only_a_server_that_worked_is_started_again_and_once() {
+        assert!(may_restart(true, None));
+        assert!(!may_restart(false, None));
+        assert!(!may_restart(true, Some(Instant::now())));
+        let mut server = Server::new();
+        server.push_line("[server] error: the old one".into());
+        server.push_line(AGAIN.into());
+        let reason = server.exit_reason(Engine::Basalt, Some(2), true);
+        assert_eq!(reason, "Basalt stopped by itself (exit code 2)");
+        server.push_line("[server] error: one request".into());
+        let reason = server.exit_reason(Engine::Basalt, Some(2), true);
+        assert!(reason.contains("exit code 2") && reason.ends_with("was: one request"));
     }
 
     #[test]

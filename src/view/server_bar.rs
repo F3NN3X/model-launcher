@@ -170,7 +170,9 @@ impl Launcher {
                         .label("Start server")
                         .icon(Icon::new(IconName::Play).size(px(16.)))
                         .primary()
-                        .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start(window, cx);
+                        })),
                 )
                 .into_any_element();
         };
@@ -194,7 +196,9 @@ impl Launcher {
                             format!("Switch to {}", selected.preset)
                         })
                         .primary()
-                        .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start(window, cx);
+                        })),
                 )
             })
             .child(

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::engine::Engine;
+use crate::{engine::Engine, transfer::UNFINISHED};
 
 /// A model this app knows more about than its file name says.
 struct Known {
@@ -164,6 +164,10 @@ fn table_mark(lower: &str) -> Option<usize> {
     TABLE_MARKS.iter().filter_map(|mark| lower.find(mark)).min()
 }
 
+pub fn is_table(file: &str) -> bool {
+    table_mark(&file.to_lowercase()).is_some()
+}
+
 /// Whether NInfer-all refuses the model without an n-gram table in another
 /// file. ninfer and Basalt have it in the model's own.
 pub fn needs_table(engine: Engine, file: &str) -> bool {
@@ -222,8 +226,13 @@ impl Pack {
 
     /// An n-gram table, which goes with a model and cannot run by itself.
     pub fn is_table(&self) -> bool {
-        table_mark(&self.file.to_lowercase()).is_some()
+        is_table(&self.file)
     }
+}
+
+/// Whether `dir` has files of the engine, or downloads to carry on with.
+pub fn in_use(engine: Engine, dir: &Path) -> bool {
+    dir.join(UNFINISHED).is_dir() || !scan(engine, dir).is_empty()
 }
 
 /// The engine's files directly in `dir`, by name. Unfinished downloads live in

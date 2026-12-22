@@ -44,47 +44,57 @@ impl Launcher {
                 n => format!("{n} models found").into(),
             }
         };
-        let found_inside = |engine: Engine| -> SharedString {
+        let one_folder = self.config.models_folder.is_some();
+        let release = |engine: Engine| -> SharedString {
+            if one_folder {
+                return "The unpacked release".into();
+            }
             match self.models_in_own_folder(engine) {
                 0 => "No models found in its models folder".into(),
                 1 => "1 model found in its models folder".into(),
                 n => format!("{n} models found in its models folder").into(),
             }
         };
-        let engines = ui::card([
-            ui::row(
+        let engines = [
+            Some(ui::row(
                 "Basalt",
                 Some("The unpacked release".into()),
                 folder("browse-basalt", "Basalt folder", &f.basalt_dir),
-            ),
-            ui::row(
-                "Basalt models",
-                Some(found(Engine::Basalt)),
-                folder(
-                    "browse-models",
-                    "Basalt models folder",
-                    &f.basalt_models_dir,
-                ),
-            ),
-            ui::row(
+            )),
+            // Not used with one folder for all models.
+            (!one_folder).then(|| {
+                ui::row(
+                    "Basalt models",
+                    Some(found(Engine::Basalt)),
+                    folder(
+                        "browse-models",
+                        "Basalt models folder",
+                        &f.basalt_models_dir,
+                    ),
+                )
+            }),
+            Some(ui::row(
                 "ninfer",
-                Some(found_inside(Engine::Ninfer)),
+                Some(release(Engine::Ninfer)),
                 folder("browse-ninfer", "ninfer folder", &f.ninfer_dir),
-            ),
-            ui::row(
+            )),
+            Some(ui::row(
                 "NInfer-all",
-                Some(found_inside(Engine::NinferAll)),
+                Some(release(Engine::NinferAll)),
                 folder("browse-ninfer-all", "NInfer-all folder", &f.ninfer_all_dir),
-            ),
-        ]);
-        let server = ui::card([ui::row(
+            )),
+        ];
+        let engines = ui::card(engines.into_iter().flatten());
+        let port = ui::row(
             "Port",
             Some("Apps kept up to date follow it at the next start".into()),
             div()
                 .w(px(140.))
                 .child(NumberInput::new(&f.port).accessibility_label("Port")),
-        )]);
+        );
+        let server = ui::card(std::iter::once(port).chain(self.sharing_rows(cx)));
         let app = ui::card([
+            self.app_version_row(cx),
             ui::row(
                 "Start with Windows",
                 Some("In the tray, without this window".into()),
@@ -124,6 +134,8 @@ impl Launcher {
             ))
             .child(ui::section("Engines", None, engines))
             .child(ui::section("Server", None, server))
+            .child(ui::section("Hugging Face", None, self.token_card(cx)))
+            .child(ui::section("Presets", None, self.preset_files_card(cx)))
             .child(ui::section("App", None, app))
             .into_any_element()
     }

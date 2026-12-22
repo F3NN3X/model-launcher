@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{engine::Engine, packs};
+use sha2::{Digest as _, Sha256};
+
+use crate::{bench::Speed, engine::Engine, packs};
 
 /// A setting picked from a fixed list, which depends on the engine.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -249,6 +251,11 @@ pub struct Preset {
     pub ram_cap_gib: u32,
     pub idle_unload_secs: IdleUnload,
     pub parallel: u32,
+    /// Added to the engine's command as they are.
+    pub extra_options: String,
+    /// What the last speed test found. Last, as a table has to be in TOML.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
 }
 
 /// Measured best with Basalt on an RTX 5090 with 64 GB of RAM.
@@ -266,6 +273,8 @@ impl Default for Preset {
             ram_cap_gib: 10,
             idle_unload_secs: IdleUnload(0),
             parallel: 2,
+            extra_options: String::new(),
+            speed: None,
         }
     }
 }
@@ -294,6 +303,34 @@ impl Preset {
             drafter: Drafter::Mtp,
             ..fresh
         }
+    }
+
+    /// The same for presets with the same settings, whatever their names.
+    pub fn settings_id(&self) -> String {
+        let bare = Self {
+            name: String::new(),
+            speed: None,
+            ..self.clone()
+        };
+        let text = serde_json::to_string(&bare).unwrap_or_default();
+        let sum = Sha256::digest(text.as_bytes());
+        sum.iter().take(6).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Its main settings in a few words.
+    pub fn summary(&self) -> String {
+        let vision = if self.has_vision() {
+            "images"
+        } else {
+            "text only"
+        };
+        let mut parts = vec![self.context.label(), self.effective_kv().label()];
+        // NInfer-all picks its own drafting.
+        if self.engine != Engine::NinferAll {
+            parts.push(self.effective_drafter().label());
+        }
+        parts.push(vision);
+        parts.join(" · ")
     }
 
     /// The KV format used: a 1M context keeps every expert on the card only

@@ -18,7 +18,7 @@ use crate::files;
 
 /// Holds incomplete files, inside the models folder: the same drive, but
 /// not where models are looked for.
-const UNFINISHED: &str = ".model-launcher";
+pub const UNFINISHED: &str = ".model-launcher";
 const BUFFER: usize = 1 << 20;
 /// Tries in a row that bring nothing, before a download gives up.
 const TRIES: u32 = 6;
@@ -77,7 +77,16 @@ impl std::error::Error for Permanent {}
 pub struct Control {
     pub done: AtomicU64,
     pub checking: AtomicBool,
+    /// Unpacking and setting up, which cannot be stopped.
+    pub setting_up: AtomicBool,
     pub stop: AtomicBool,
+}
+
+impl Control {
+    pub fn begin_setup(&self) {
+        self.checking.store(false, Relaxed);
+        self.setting_up.store(true, Relaxed);
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -189,7 +198,8 @@ pub fn discard(wanted: &Wanted, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove(path: &Path) -> Result<()> {
+/// Delete the file, if there is one.
+pub fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(err) if err.kind() != ErrorKind::NotFound => {
             Err(err).with_context(|| format!("delete {}", path.display()))

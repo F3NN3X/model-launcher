@@ -3,23 +3,32 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
+mod bench;
+mod claude;
 mod config;
 mod engine;
+mod engines;
 mod files;
+mod fit;
+mod gate;
 mod hub;
 mod instance;
 mod jobs;
 mod launch;
 mod monitor;
+mod origins;
 mod packs;
 mod preset;
+mod preset_file;
 mod process;
+mod secrets;
 mod server;
 mod startup;
 mod system;
 mod transfer;
 mod tray;
 mod ui;
+mod updates;
 mod view;
 
 use gpui_kit::{App, QuitMode};

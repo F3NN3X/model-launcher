@@ -135,6 +135,14 @@ impl Launcher {
             )),
         ];
 
+        let extra = ui::row(
+            "Extra options",
+            Some(format!("Added to {}'s command as they are", p.engine.name()).into()),
+            div()
+                .w(px(WIDE))
+                .child(Input::new(&f.extra_options).aria_label("Extra options")),
+        );
+
         v_flex()
             .gap(px(24.))
             .child(header)
@@ -149,6 +157,8 @@ impl Launcher {
                 None,
                 ui::card(requests.into_iter().flatten()),
             ))
+            .child(ui::section("Advanced", None, ui::card([extra])))
+            .child(self.speed_section(cx))
             .into_any_element()
     }
 

@@ -22,20 +22,34 @@ use crate::{
     startup, ui,
 };
 
+mod app_update;
 mod apps_page;
 mod background;
+mod engines_page;
 mod form;
+mod hub_fit;
 mod hub_page;
 mod log_page;
+mod model_updates;
 mod models_page;
+mod preset_files;
 mod preset_page;
 mod server_bar;
 mod settings_page;
+mod sharing;
 mod sidebar;
+mod speed;
+mod token;
 
+use app_update::AppUpdate;
 pub use background::{Opening, open};
+use engines_page::Engines;
 use form::Fields;
 use hub_page::Hub;
+use model_updates::ModelUpdates;
+use sharing::Sharing;
+use speed::Test;
+use token::Token;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -44,6 +58,7 @@ enum Page {
     Models,
     /// Finding models to download.
     Hub,
+    Engines,
     Apps,
     Settings,
 }
@@ -58,9 +73,15 @@ pub struct Launcher {
     tables: Vec<Pack>,
     jobs: Entity<Jobs>,
     hub: Hub,
+    token: Token,
+    model_updates: ModelUpdates,
+    app_update: AppUpdate,
+    engines: Engines,
     server: Entity<Server>,
     /// The status before the last change, to tell the user about a new one.
     seen_status: Status,
+    sharing: Sharing,
+    test: Test,
     monitor: Entity<Monitor>,
     low_ram: LowRamAlarm,
     starts_with_windows: bool,
@@ -76,12 +97,12 @@ impl Launcher {
         let (file, config) = ConfigFile::open(ConfigFile::default_path());
         let (tables, packs) = scan(&config);
         let jobs = cx.new(|_| Jobs::new(&config));
-        let (hub, hub_sub) = Hub::new(window, cx);
+        let (hub, hub_subs) = Hub::new(window, cx);
         let server = cx.new(|_| Server::new());
         let monitor = cx.new(Monitor::new);
         let (fields, mut subs) = Fields::new(&config, &packs, window, cx);
+        subs.extend(hub_subs);
         subs.extend([
-            hub_sub,
             cx.observe(&jobs, |_, _, cx| cx.notify()),
             cx.subscribe_in(&jobs, window, Self::on_job_finished),
             cx.observe_in(&server, window, Self::on_server_change),
@@ -103,8 +124,14 @@ impl Launcher {
             tables,
             jobs,
             hub,
+            token: Token::load(),
+            model_updates: ModelUpdates::load(),
+            app_update: AppUpdate::default(),
+            engines: Engines::default(),
             server,
             seen_status: Status::Stopped,
+            sharing: Sharing::default(),
+            test: Test::default(),
             monitor,
             low_ram: LowRamAlarm::default(),
             starts_with_windows: startup::enabled(),
@@ -115,6 +142,13 @@ impl Launcher {
         };
         view.sync(true, window, cx);
         view.update_tray(cx);
+        if !view.config.managed.is_empty() {
+            view.check_engines(cx);
+        }
+        view.sync_sharing(cx);
+        view.look_for_app_update(cx);
+        view.learn_from_sizes();
+        view.check_models(cx);
         view
     }
 
@@ -140,10 +174,19 @@ impl Launcher {
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         match page {
-            Page::Hub => self.search_hub(cx),
+            Page::Hub => {
+                self.search_hub(cx);
+                self.read_sizes(cx);
+            }
+            Page::Engines => self.check_engines(cx),
             Page::Apps => self.check_apps(cx),
-            Page::Settings => self.starts_with_windows = startup::enabled(),
-            Page::Preset | Page::Log | Page::Models => {}
+            Page::Settings => {
+                self.starts_with_windows = startup::enabled();
+                self.check_token(cx);
+                self.sync_sharing(cx);
+            }
+            Page::Models => self.check_models(cx),
+            Page::Preset | Page::Log => {}
         }
         cx.notify();
     }
@@ -190,14 +233,21 @@ impl Launcher {
     }
 
     /// Start the selected preset, replacing the running server if there is one.
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether nothing kept it from that.
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let preset = self.config.preset();
         let own_port = self.server.read(cx).launch().map(|running| running.port);
         let launch = Launch::new(&self.config, preset);
         match (launch::problem(&self.config, preset, own_port), own_port) {
             // The running server is fine, so its status stays as it is.
-            (Some(why), Some(_)) => window.push_notification(Notification::error(why), cx),
-            (Some(why), None) => self.server.update(cx, |server, cx| server.refuse(why, cx)),
+            (Some(why), Some(_)) => {
+                window.push_notification(Notification::error(why), cx);
+                false
+            }
+            (Some(why), None) => {
+                self.server.update(cx, |server, cx| server.refuse(why, cx));
+                false
+            }
             (None, own_port) => {
                 self.update_apps(launch.model, window, cx);
                 self.server.update(cx, |server, cx| match own_port {
@@ -205,6 +255,7 @@ impl Launcher {
                     None => server.start(launch, cx),
                 });
                 self.check_apps(cx);
+                true
             }
         }
     }
@@ -228,6 +279,7 @@ impl Render for Launcher {
             Page::Preset => scrolling(self.save_warning(), self.preset_page(cx)),
             Page::Models => scrolling(self.save_warning(), self.models_page(cx)),
             Page::Hub => scrolling(self.save_warning(), self.hub_page(cx)),
+            Page::Engines => scrolling(self.save_warning(), self.engines_page(cx)),
             Page::Apps => scrolling(self.save_warning(), self.apps_page(cx)),
             Page::Settings => scrolling(self.save_warning(), self.settings_page(cx)),
             Page::Log => self.log_page(cx),

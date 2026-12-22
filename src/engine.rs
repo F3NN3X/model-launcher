@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Engine {
     #[default]
@@ -31,6 +31,15 @@ impl Engine {
     /// The extension of its model files.
     pub fn extension(self) -> &'static str {
         if self.is_ninfer() { "ninfer" } else { "basalt" }
+    }
+
+    /// Its subfolder in the one folder for all models.
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::Basalt => "basalt",
+            Self::Ninfer => "ninfer",
+            Self::NinferAll => "ninfer-all",
+        }
     }
 
     /// How often Ctrl+C must be pressed: NInfer-all asks for a second one.

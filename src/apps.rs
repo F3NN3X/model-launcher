@@ -25,9 +25,9 @@ pub const MODEL_ID: &str = "qwen-local";
 const MODEL_NAME: &str = "Qwen local";
 const PROVIDER: &str = "local";
 /// Basalt takes any key, but the apps want one that is not empty.
-const KEY: &str = "local";
+pub const KEY: &str = "local";
 /// Kept free for the answer; the limit the apps' older local entries use.
-const MAX_OUTPUT: u32 = 32_768;
+pub const MAX_OUTPUT: u32 = 32_768;
 
 /// What an app has to know about the server.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -10,7 +10,7 @@ use crate::{
     apps::{LocalModel, MODEL_ID},
     config::Config,
     engine::Engine,
-    packs,
+    engines, packs,
     preset::{Choice as _, Drafter, NgramTable, Preset},
     system,
 };
@@ -34,14 +34,14 @@ pub struct Launch {
 
 impl Launch {
     pub fn new(config: &Config, preset: &Preset) -> Self {
-        let dir = config.engine_dir(preset.engine).to_path_buf();
-        let (exe, args) = match preset.engine {
-            Engine::Basalt => (
-                dir.join("bin").join("basalt.exe"),
-                basalt_args(config, preset),
-            ),
-            _ => (dir.join("ninfer-serve.exe"), ninfer_args(config, preset)),
+        let dir = config.engine_dir(preset.engine);
+        let exe = engines::exe(preset.engine, &dir);
+        let mut args = match preset.engine {
+            Engine::Basalt => basalt_args(config, preset),
+            _ => ninfer_args(config, preset),
         };
+        // Last, where they win over the same option given before.
+        args.extend(split_options(&preset.extra_options));
         Self {
             preset: preset.name.clone(),
             engine: preset.engine,
@@ -83,6 +83,25 @@ impl Launch {
     }
 }
 
+/// Split at spaces, except inside double quotes.
+fn split_options(text: &str) -> Vec<String> {
+    let mut options = Vec::new();
+    let mut option: Option<String> = None;
+    let mut quoted = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                option.get_or_insert_default();
+            }
+            c if c.is_whitespace() && !quoted => options.extend(option.take()),
+            c => option.get_or_insert_default().push(c),
+        }
+    }
+    options.extend(option);
+    options
+}
+
 /// The arguments being put together: `--flag value` pairs and bare flags.
 struct Args(Vec<String>);
 
@@ -100,10 +119,8 @@ impl Args {
 
 fn basalt_args(config: &Config, preset: &Preset) -> Vec<String> {
     let pack = config.model_path(preset.engine, &preset.model);
-    // In the engine's own folder also for a model that was moved out of it.
-    let totals = config
-        .models_dir(preset.engine)
-        .join(packs::totals_file(&preset.model));
+    // Where they are already, else in the engine's own folder.
+    let totals = config.model_path(preset.engine, &packs::totals_file(&preset.model));
     let ngram_table = match preset.ngram_table {
         NgramTable::Direct => "direct",
         NgramTable::Ram => "ram",
@@ -163,11 +180,14 @@ fn ninfer_args(config: &Config, preset: &Preset) -> Vec<String> {
             _ if is_qwen38(&preset.model) => ("mtp", 4),
             _ => ("mtp", 5),
         };
+        // Its web page is otherwise downloaded again for each models folder.
+        let page = config.ninfer_dir.join("models").join("webui");
         args = args
             .pair("--spec", spec)
             .pair("--draft-tokens", tokens)
             .flag("--lm-head-draft")
-            .flag("--webui");
+            .flag("--webui")
+            .pair("--webui-dir", page.to_string_lossy());
     }
     if let Some(table) = config.ngram_table(preset.engine, &preset.model) {
         args = args.pair("--ngram-table", table.to_string_lossy());
@@ -195,7 +215,7 @@ pub fn problem(config: &Config, preset: &Preset, own_port: Option<u16>) -> Optio
     let engine = preset.engine;
     if !launch.exe.is_file() {
         return Some(format!(
-            "{} was not found at {}. Check its folder in Settings.",
+            "{} was not found at {}. Install it on the Engines page, or check its folder in Settings.",
             engine.name(),
             launch.exe.display()
         ));
@@ -241,9 +261,15 @@ fn read_head(path: &Path) -> [u8; HEAD] {
 /// Whether the engine loads a file that starts with `head`: a `.ninfer` one has
 /// "NINFER" and two bytes for its version, of which only the fork knows 4.
 pub fn loads(engine: Engine, head: &[u8; HEAD]) -> bool {
-    let version = head
-        .strip_prefix(b"NINFER")
-        .map(|v| u16::from_be_bytes([v[0], v[1]]));
+    loads_version(engine, version(head))
+}
+
+pub fn version(head: &[u8; HEAD]) -> Option<u16> {
+    head.strip_prefix(b"NINFER")
+        .map(|v| u16::from_be_bytes([v[0], v[1]]))
+}
+
+pub fn loads_version(engine: Engine, version: Option<u16>) -> bool {
     match engine {
         Engine::Basalt => true,
         Engine::Ninfer => version == Some(3),
@@ -300,7 +326,7 @@ mod tests {
     fn the_default_ninfer_command() {
         assert_eq!(
             args(ninfer(Engine::Ninfer, "qwen3_8_27b_nvfp4.ninfer")),
-            r"E:\ninfer\models\qwen3_8_27b_nvfp4.ninfer --model-id qwen-local --max-context 160000 --default-max-tokens 32768 --max-concurrency 2 --prefill-chunk 4096 --max-shared-prefixes 16 --host 127.0.0.1 --port 8081 --cors --preserve-thinking --max-pending-requests 50 --pending-timeout-ms 3000000 --kv-dtype k8v4 --spec mtp --draft-tokens 4 --lm-head-draft --webui"
+            r"E:\ninfer\models\qwen3_8_27b_nvfp4.ninfer --model-id qwen-local --max-context 160000 --default-max-tokens 32768 --max-concurrency 2 --prefill-chunk 4096 --max-shared-prefixes 16 --host 127.0.0.1 --port 8081 --cors --preserve-thinking --max-pending-requests 50 --pending-timeout-ms 3000000 --kv-dtype k8v4 --spec mtp --draft-tokens 4 --lm-head-draft --webui --webui-dir E:\ninfer\models\webui"
         );
     }
 
@@ -355,6 +381,21 @@ mod tests {
         });
         assert!(!line.contains("--vision") && !line.contains("--drafter"));
         assert!(line.contains("--idle-unload 900") && line.ends_with("--spec 0"));
+    }
+
+    #[test]
+    fn extra_options_come_last_and_may_be_quoted() {
+        let extra_options = r#" --gpu 0  --file "C:\a b\c.json" "" "#.into();
+        let args = Launch::new(
+            &config(),
+            &Preset {
+                extra_options,
+                ..shockem()
+            },
+        )
+        .args;
+        let last = &args[args.len() - 5..];
+        assert_eq!(last, ["--gpu", "0", "--file", r"C:\a b\c.json", ""]);
     }
 
     #[test]
