@@ -31,6 +31,10 @@ jobs:
           }
           "VERSION=$version" >> $env:GITHUB_ENV
 
+      - name: Take the notes from CHANGELOG.md
+        shell: pwsh
+        run: installer\notes.ps1 -Version $env:VERSION
+
       - name: Test
         run: cargo test --locked
 
@@ -102,7 +106,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME --verify-tag --generate-notes `
+          gh release create $env:GITHUB_REF_NAME --verify-tag `
+            --notes-file target\notes.md --generate-notes `
             --title "Model Launcher $env:VERSION" `
             "target\installer\model-launcher-$env:VERSION-setup.exe"
           if ($LASTEXITCODE) { throw "gh ended with $LASTEXITCODE" }
