@@ -864,7 +864,7 @@ pub const TOPICS: &[Topic] = &[
             List(&[
                 "A request with very many tokens takes long to read, before the first word of the answer",
                 "An error about the context means that the conversation is longer than the preset allows",
-                "Cut off means that the app or you ended the request early",
+                "Cut off means that the answer came to the limit that the app or the context gave",
             ]),
             Text(
                 "Nothing is saved, and it is off again when you close the app. What was asked or answered is not looked at, but an error may quote a part of it.",
