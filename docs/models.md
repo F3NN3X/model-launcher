@@ -20,6 +20,7 @@ The *Models* page lists the model files on this computer with their size and pre
 - **Download** loads the model, or shows the files if there are several.
 - For llama.cpp there are far too many models to list. You see the first 1,000 chat models in the chosen order, and the search asks Hugging Face for others.
 - Which of the two ninfers a `.ninfer` model is for is read from its name and tags, so a few may be listed under the wrong one.
+- For strata-relic the list is fixed, as it runs one model: the original, an abliterated version, and the pages with the n-gram table and the DFlash 2 file.
 
 ### What the colours mean
 
@@ -52,7 +53,8 @@ D:\models
 ├── basalt        .basalt files
 ├── ninfer        .ninfer files
 ├── ninfer-all    .ninfer files
-└── llama.cpp     .gguf files
+├── llama.cpp     .gguf files
+└── strata-relic  .gguf, .gguf_file and .pack files
 ```
 
 *Move them here* moves the models there are. Until then they are used from where they were.
@@ -89,3 +91,12 @@ A `.gguf` adapter in llama.cpp's models folder shows under *LoRA adapter* in pre
 ### N-gram tables
 
 Qwen4 on NInfer-all needs an n-gram table in a file of its own. *Find table* searches for one. With several, the largest one that fits the model is used.
+
+### Files of strata-relic
+
+| File | What it is |
+| --- | --- |
+| `Qwen4-35B-A3B-GSQ-RCO-….gguf` | The model, 15.5 GB |
+| `Qwen4-35B-A3B-engram-….gguf_file` | Its n-gram table, 15.4 GB. The engine does not start without it |
+| `Qwen4-35B-A3B-DFlash2.pack` | Writes faster by guessing ahead, 0.4 GB. It is called `stage1_bf16.pack` on Hugging Face and gets this name when the app loads it |
+| `prepared\` | The copy for the engine, made at the [first start](engines.md#strata-relic) |

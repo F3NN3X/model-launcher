@@ -14,6 +14,8 @@ pub const APP_NAME: &str = "Model Launcher";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
+    /// Open the live window.
+    Live,
     Start,
     Stop,
     /// Run the preset at this index, in place of a running one.
@@ -22,6 +24,7 @@ pub enum Action {
 }
 
 const OPEN: &str = "open";
+const LIVE: &str = "live";
 const START: &str = "start";
 const STOP: &str = "stop";
 const RUN: &str = "run:";
@@ -31,6 +34,7 @@ impl Action {
     fn from_id(id: &str) -> Option<Self> {
         Some(match id {
             OPEN => Self::Open,
+            LIVE => Self::Live,
             START => Self::Start,
             STOP => Self::Stop,
             QUIT => Self::Quit,
@@ -123,6 +127,7 @@ fn menu(shown: &Shown) -> tray_icon::menu::Result<Menu> {
     };
     Menu::with_items(&[
         &MenuItem::with_id(OPEN, format!("Open {APP_NAME}"), true, None),
+        &MenuItem::with_id(LIVE, "Live window", true, None),
         &PredefinedMenuItem::separator(),
         &toggle,
         &presets,

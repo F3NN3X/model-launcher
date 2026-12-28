@@ -246,6 +246,14 @@ impl Launcher {
         // The engine's own, as several can run behind the address for apps.
         let url = running.url();
         actions
+            .when(!running.model.embeds, |el| {
+                el.child(
+                    Button::new("live-window")
+                        .label("Live window")
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| this.show_live(cx))),
+                )
+            })
             .when(
                 matches!(status, Status::Ready | Status::Asleep)
                     && running.remote.is_none()

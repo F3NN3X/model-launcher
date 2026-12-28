@@ -13,7 +13,7 @@ use crate::{
     engine::Engine,
     engines,
     family::Traits,
-    gguf, packs,
+    files, gguf, packs,
     preset::{Choice as _, Drafter, Kv, NgramTable, Preset},
     remote::{self, Remote},
     secrets::{self, Secret},
@@ -47,7 +47,10 @@ pub struct Launch {
 impl Launch {
     pub fn new(config: &Config, preset: &Preset) -> Self {
         let dir = config.engine_dir(preset.engine);
-        let exe = engines::exe(preset.engine, &dir);
+        let exe = match preset.engine {
+            Engine::Relic => engines::relic_python(&dir),
+            engine => engines::exe(engine, &dir),
+        };
         let traits = config.traits(preset);
         let preset = &traits
             .as_ref()
@@ -59,6 +62,7 @@ impl Launch {
                 embedding_args(config, preset)
             }
             Engine::LlamaCpp => llama_args(config, preset),
+            Engine::Relic => relic_args(config, preset),
             Engine::Other => Vec::new(),
         };
         // Last, where they win over the same option given before.
@@ -144,6 +148,14 @@ impl Launch {
     /// The address for everyone else.
     pub fn public_url(&self) -> String {
         format!("http://{HOST}:{}", self.public_port)
+    }
+
+    /// Put in place what the command needs of this app's own.
+    pub fn prepare(&self) -> anyhow::Result<()> {
+        match self.engine {
+            Engine::Relic => files::write_atomic(&relic_script(), RELIC),
+            _ => Ok(()),
+        }
     }
 
     /// The command as one line, for the log.
@@ -340,6 +352,33 @@ fn llama_args(config: &Config, preset: &Preset) -> Vec<String> {
     args.0
 }
 
+/// What runs strata-relic: it has no server of its own.
+const RELIC: &str = include_str!("relic.py");
+
+fn relic_script() -> PathBuf {
+    files::local().join("ModelLauncher").join("relic.py")
+}
+
+fn relic_args(config: &Config, preset: &Preset) -> Vec<String> {
+    let model = config.model_path(preset.engine, &preset.model);
+    let mut args = Args(vec![relic_script().to_string_lossy().into()])
+        .pair("--model", model.to_string_lossy());
+    if let Some(table) = config.companion(preset.engine, &preset.model) {
+        args = args.pair("--table", table.to_string_lossy());
+    }
+    if preset.drafter == Drafter::Dflash2
+        && let Some(draft) = config.draft_model(preset.engine, &preset.model)
+    {
+        args = args.pair("--draft", draft.to_string_lossy());
+    }
+    args.pair("--model-id", config.id_of(preset))
+        .pair("--max-context", preset.context.0)
+        .pair("--kv", preset.kv.label())
+        .pair("--host", HOST)
+        .pair("--port", config.port)
+        .0
+}
+
 /// For a model that makes text searchable. Many of these read a text in one go,
 /// so as much of it as fits in the context has to be one batch.
 fn embedding_args(config: &Config, preset: &Preset) -> Vec<String> {
@@ -414,7 +453,8 @@ pub fn problem(config: &Config, preset: &Preset, own_ports: &[u16]) -> Option<St
         ));
     }
     let model = config.model_path(engine, &preset.model);
-    if let Some(missing) = packs::missing_part(&model) {
+    // strata-relic only reads the first.
+    if let Some(missing) = packs::missing_part(&model).filter(|_| engine != Engine::Relic) {
         return Some(format!(
             "The model needs {}, which was not found.",
             missing.display()
@@ -431,6 +471,12 @@ pub fn problem(config: &Config, preset: &Preset, own_ports: &[u16]) -> Option<St
         && config.companion(engine, &preset.model).is_none()
     {
         return Some("This model needs its n-gram table. Get it on the Models page.".into());
+    }
+    if engine == Engine::Relic
+        && preset.drafter == Drafter::Dflash2
+        && config.draft_model(engine, &preset.model).is_none()
+    {
+        return Some("The DFlash 2 file for drafting was not found. Get it on the Models page, or turn Drafting off under More settings.".into());
     }
     if engine != Engine::Basalt && !loads(engine, &read_head(&model)) {
         return Some(format!("{} {}", preset.model, wrong_version(engine)));
@@ -468,7 +514,7 @@ fn read_head(path: &Path) -> [u8; HEAD] {
 /// "NINFER" and two bytes for its version, of which only the fork knows 4.
 pub fn loads(engine: Engine, head: &[u8; HEAD]) -> bool {
     match engine {
-        Engine::LlamaCpp => head.starts_with(gguf::MAGIC),
+        Engine::LlamaCpp | Engine::Relic => head.starts_with(gguf::MAGIC),
         _ => loads_version(engine, version(head)),
     }
 }
@@ -480,7 +526,7 @@ pub fn version(head: &[u8; HEAD]) -> Option<u16> {
 
 pub fn loads_version(engine: Engine, version: Option<u16>) -> bool {
     match engine {
-        Engine::Basalt | Engine::LlamaCpp | Engine::Other => true,
+        Engine::Basalt | Engine::LlamaCpp | Engine::Relic | Engine::Other => true,
         Engine::Ninfer => version == Some(3),
         Engine::NinferAll => matches!(version, Some(3 | 4)),
     }
@@ -621,6 +667,51 @@ mod tests {
             ..int8
         };
         assert!(args(million).contains("--kv nvfp4"));
+    }
+
+    #[test]
+    fn strata_relic_gets_its_table_and_draft_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            models_folder: Some(dir.path().join("models")),
+            relic_dir: dir.path().into(),
+            port: 1,
+            ..config()
+        };
+        let own = config.models_dir(Engine::Relic);
+        fs::create_dir_all(&own).unwrap();
+        let python = engines::relic_python(dir.path());
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::write(python, "").unwrap();
+        let model = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
+        fs::write(own.join(model), "GGUF\0\0\0\0").unwrap();
+        let preset = Preset::default().with_model(Engine::Relic, model.into());
+        let why = |preset: &Preset| problem(&config, preset, &[1]);
+        assert!(why(&preset).unwrap().contains("n-gram table"));
+        fs::write(own.join("Qwen4-35B-A3B-engram-Q5_1.gguf_file"), "").unwrap();
+        assert!(why(&preset).unwrap().contains("DFlash 2"));
+        let without = Preset {
+            drafter: Drafter::Off,
+            ..preset.clone()
+        };
+        assert_eq!(why(&without), None);
+        fs::write(own.join("Qwen4-35B-A3B-DFlash2.pack"), "").unwrap();
+        assert_eq!(why(&preset), None);
+
+        let launch = Launch::new(&config, &preset);
+        let path = |file: &str| own.join(file).display().to_string();
+        assert_eq!(
+            launch.args[1..].join(" "),
+            format!(
+                "--model {} --table {} --draft {} --model-id my-model --max-context 131072 --kv q4_0 --host 127.0.0.1 --port 1",
+                path(model),
+                path("Qwen4-35B-A3B-engram-Q5_1.gguf_file"),
+                path("Qwen4-35B-A3B-DFlash2.pack")
+            )
+        );
+        assert!(!launch.model.vision);
+        let args = Launch::new(&config, &without).args.join(" ");
+        assert!(!args.contains("--draft"));
     }
 
     #[test]

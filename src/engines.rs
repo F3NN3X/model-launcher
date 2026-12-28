@@ -86,6 +86,7 @@ fn repository(engine: Engine) -> &'static str {
         Engine::Ninfer => "natpate/ninfer-windows",
         Engine::NinferAll => "iamwavecut/ninfer-all",
         Engine::LlamaCpp => "ggml-org/llama.cpp",
+        Engine::Relic => "KyokoTanaami/strata-relic",
         // Not one that can be asked for.
         Engine::Other => "",
     }
@@ -166,6 +167,7 @@ fn pick(engine: Engine, assets: &[Asset], compute: Option<(i32, i32)>) -> Result
                 && asset.name.contains(kind)
                 && asset.name.ends_with("-x64.zip")
         }
+        Engine::Relic => asset.name.contains("-windows-x64-") && asset.name.ends_with(".zip"),
         Engine::Other => false,
     };
     let asset = assets
@@ -228,6 +230,7 @@ pub fn exe(engine: Engine, dir: &Path) -> PathBuf {
         Engine::Basalt => dir.join("bin").join("basalt.exe"),
         Engine::Ninfer | Engine::NinferAll => dir.join("ninfer-serve.exe"),
         Engine::LlamaCpp => dir.join("llama-server.exe"),
+        Engine::Relic => dir.join("strata.exe"),
         Engine::Other => PathBuf::new(),
     }
 }
@@ -285,8 +288,10 @@ pub fn install(
         "The archive has no {}",
         exe(engine, &dir).display()
     );
-    if engine == Engine::Basalt {
-        make_python_environment(&dir)?;
+    match engine {
+        Engine::Basalt => make_python_environment(&dir)?,
+        Engine::Relic => add_server(&dir, control, pause)?,
+        _ => {}
     }
     fs::write(dir.join(READY), "")?;
     // Parts of downloads of older versions.
@@ -330,6 +335,45 @@ fn extract(archive: &Path, dir: &Path) -> Result<()> {
         .join("System32")
         .join("tar.exe");
     run(Command::new(tar).arg("-xf").arg(archive).arg("-C").arg(dir)).context("unpack the archive")
+}
+
+/// The Python that runs strata-relic's server; see [`add_server`].
+pub fn relic_python(dir: &Path) -> PathBuf {
+    dir.join("control").join("python").join("python.exe")
+}
+
+/// strata-relic is only an engine. The release of Strata that it was made from
+/// has the server for it, with a Python of its own.
+fn add_server(dir: &Path, control: &Control, pause: std::time::Duration) -> Result<()> {
+    let about = fs::read_to_string(dir.join("README_WINDOWS.txt")).context("read its README")?;
+    let tag = strata_version(&about).context("strata-relic does not say what it was made from")?;
+    let asset = ask_for("Niko1221/Strata", &format!("tags/{tag}"))?
+        .assets
+        .into_iter()
+        .find(|a| a.name.starts_with("strata-control-") && a.name.ends_with("-windows-x86_64.zip"))
+        .with_context(|| format!("Strata {tag} has no server for this PC"))?
+        .wanted()?;
+    let root = root(Engine::Relic);
+    let loaded = root.join(&asset.file);
+    transfer::remove(&loaded)?;
+    let open = |file: &Wanted, from| hub::open_url(&file.path, from);
+    let end = transfer::download(&asset, &root, control, open, pause)?;
+    ensure!(end == End::Finished, "It was stopped");
+    unpack(&loaded, &dir.join("control"))?;
+    transfer::remove(&loaded)?;
+    ensure!(
+        relic_python(dir).is_file(),
+        "Strata's server has no {}",
+        relic_python(dir).display()
+    );
+    Ok(())
+}
+
+/// From a line such as "Upstream: Niko1221/Strata v0.2.37, 7c98495…".
+fn strata_version(about: &str) -> Option<&str> {
+    let (_, rest) = about.split_once("Upstream: Niko1221/Strata ")?;
+    let tag = rest.split([',', ' ', '\r', '\n']).next()?;
+    is_plain(tag).then_some(tag)
 }
 
 /// Basalt's server is in Python; uv makes the environment its lock file names.
@@ -424,6 +468,12 @@ pub fn version_of(engine: Engine, dir: &Path) -> Option<String> {
             let text = String::from_utf8(output.stderr).ok()?;
             let (_, version) = text.split_once("version: ")?;
             version.lines().next()?.into()
+        }
+        // "strata-relic v0.1.0 | Windows x64 | CUDA 13"
+        Engine::Relic => {
+            let text = fs::read_to_string(dir.join("README_WINDOWS.txt")).ok()?;
+            let rest = text.strip_prefix("strata-relic ")?;
+            rest.split_whitespace().next()?.into()
         }
         Engine::Other => return None,
     };
@@ -558,6 +608,16 @@ mod tests {
         assert_eq!(sizes(Some((12, 0))), (6, Some(2)));
         assert_eq!(sizes(Some((6, 1))), (4, Some(1)));
         assert_eq!(sizes(None), (7, None));
+    }
+
+    #[test]
+    fn strata_relic_says_which_server_it_needs() {
+        let about = "strata-relic v0.1.0 | Windows x64\r\n\r\nUpstream: Niko1221/Strata v0.2.37, 7c98495\r\n";
+        assert_eq!(strata_version(about), Some("v0.2.37"));
+        assert_eq!(strata_version("Upstream: Niko1221/Strata ../x, 7"), None);
+        assert_eq!(strata_version("no word of it"), None);
+        let all = assets(&[("strata-relic-v0.1.0-windows-x64-cuda13.zip", 1)]);
+        assert!(pick(Engine::Relic, &all, Some((8, 6))).is_ok());
     }
 
     #[test]

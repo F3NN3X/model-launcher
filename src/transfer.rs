@@ -415,6 +415,22 @@ pub fn unfinished(dir: &Path) -> Vec<(Wanted, u64)> {
 /// Move the model `from`, with all its parts, into `dir`. On another drive it
 /// is copied, and the original only deleted once the copy is complete.
 pub fn relocate(from: &Path, dir: &Path, control: &Control) -> Result<End> {
+    let end = relocate_files(from, dir, control)?;
+    let copy = packs::prepared(from);
+    if end == End::Finished && packs::prepared_bytes(from) > 0 {
+        let target = dir.join(from.file_name().unwrap_or_default());
+        let target = packs::prepared(&target);
+        let folder = target.parent().unwrap_or(dir);
+        let moved = fs::create_dir_all(folder).and_then(|()| fs::rename(&copy, &target));
+        if moved.is_err() {
+            // It is made again there at the next start.
+            let _ = fs::remove_dir_all(&copy);
+        }
+    }
+    Ok(end)
+}
+
+fn relocate_files(from: &Path, dir: &Path, control: &Control) -> Result<End> {
     let mut moves = Vec::new();
     for from in packs::files_of(from) {
         let target = dir.join(from.file_name().context("the path has no file name")?);
@@ -511,6 +527,26 @@ mod tests {
             later: Vec::new(),
             sha256: sum.iter().map(|byte| format!("{byte:02x}")).collect(),
         }
+    }
+
+    #[test]
+    fn the_copy_of_strata_relic_moves_with_its_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new");
+        fs::create_dir(&new).unwrap();
+        let (from, other) = (dir.path().join("m.gguf"), dir.path().join("n.gguf"));
+        for model in [&from, &other] {
+            fs::write(model, TEXT).unwrap();
+            fs::create_dir_all(packs::prepared(model)).unwrap();
+            fs::write(packs::prepared(model).join("trunk40.gguf"), TEXT).unwrap();
+        }
+        relocate(&from, &new, &Control::default()).unwrap();
+        assert!(!packs::prepared(&from).exists());
+        assert!(packs::prepared_bytes(&new.join("m.gguf")) > 0);
+        assert!(
+            packs::prepared_bytes(&other) > 0,
+            "that of another model stays"
+        );
     }
 
     #[test]

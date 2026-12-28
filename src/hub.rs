@@ -219,6 +219,9 @@ impl Repo {
 /// `.gguf` ones to load, so those are the first ones whose names hold `text`,
 /// and only those that chat, or with `embeds` that make text searchable.
 pub fn list(engine: Engine, sort: Sort, embeds: bool, text: &str) -> Result<Vec<Repo>> {
+    if engine == Engine::Relic {
+        return RELIC.iter().map(|id| repo(id)).collect();
+    }
     let is_huge = engine == Engine::LlamaCpp;
     let kind = match engine {
         Engine::LlamaCpp if embeds => "gguf,feature-extraction",
@@ -260,6 +263,27 @@ pub fn list(engine: Engine, sort: Sort, embeds: bool, text: &str) -> Result<Vec<
         repos.sort_by_key(|repo| Reverse(repo.downloads_all_time));
     }
     Ok(repos)
+}
+
+/// What strata-relic was made and measured with: its models, then the n-gram
+/// table and the draft model that go with them. There are hundreds of other
+/// versions of the model, of which nobody has said that they run.
+const RELIC: [&str; 4] = [
+    "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+    "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF",
+    "unsloth/Qwen4-35B-A3B-GGUF",
+    "KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2",
+];
+
+fn repo(id: &str) -> Result<Repo> {
+    let request = || {
+        let request = AGENT.get(format!("{SITE}/api/models/{id}"));
+        FIELDS
+            .iter()
+            .fold(request, |request, field| request.query("expand[]", field))
+    };
+    let answer = call(request).context("ask Hugging Face")?;
+    serde_json::from_reader(answer.into_body().into_reader()).context("read Hugging Face's answer")
 }
 
 /// The address of the next page in a `Link` header, if it is Hugging Face's.
@@ -332,7 +356,11 @@ fn read_files(engine: Engine, repo: &str, json: impl Read) -> Result<Vec<Wanted>
         .filter_map(|entry| {
             let Part { bytes, sha256 } = part(&entry.path)?;
             // One that lacks a part is of no use.
-            let later = packs::later_parts(&entry.path);
+            let later = match engine {
+                // All that it reads of the model is in the first.
+                Engine::Relic => Vec::new(),
+                _ => packs::later_parts(&entry.path),
+            };
             Some(Wanted {
                 repo: repo.into(),
                 file: packs::local_name(repo, &entry.path)?,

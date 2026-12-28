@@ -115,6 +115,7 @@ impl Launcher {
     fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::Open => bring_back(window),
+            Action::Live => self.show_live(cx),
             Action::Start if !self.servers.any_runs(cx) => {
                 self.start(window, cx);
             }

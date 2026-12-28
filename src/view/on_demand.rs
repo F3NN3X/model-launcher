@@ -18,6 +18,7 @@ use crate::{
     config::Config,
     door::{Door, Route, To},
     engine::Engine,
+    live::Live,
     preset::Preset,
     server::{Server, Status},
     system, ui, usage,
@@ -44,6 +45,7 @@ pub(super) struct OnDemand {
     state: State,
     wakes: Sender<String>,
     pub watch: Arc<Watch>,
+    pub live: Arc<Live>,
     /// The models that the user stopped, so requests do not start them.
     pub held: HashSet<String>,
     /// Those that wait until others have made room for them.
@@ -110,6 +112,7 @@ impl OnDemand {
             state: State::Closed,
             wakes,
             watch: Arc::default(),
+            live: Arc::default(),
             held: HashSet::new(),
             waiting: HashSet::new(),
             freed: None,
@@ -156,7 +159,7 @@ impl Launcher {
             self.on_demand.state = State::Closed;
             self.on_demand.state = match Door::open(port, self.on_demand.wakes.clone()) {
                 Ok(door) => {
-                    door.show_to(&self.on_demand.watch);
+                    door.show_to(&self.on_demand.watch, &self.on_demand.live);
                     State::Open(door)
                 }
                 Err(err) => State::Failed(format!("Port {port} could not be opened: {err}").into()),

@@ -63,9 +63,9 @@ License: MIT
 LicenseUrl: $site/blob/main/LICENSE
 ShortDescription: Runs local language models and keeps your coding tools pointed at them.
 Description: |-
-  Installs and updates the servers Basalt, ninfer, NInfer-all and llama.cpp, gets
-  models from Hugging Face, and serves them under names you choose to any app that
-  speaks the OpenAI or Anthropic API.
+  Installs and updates the servers Basalt, ninfer, NInfer-all, llama.cpp and
+  strata-relic, gets models from Hugging Face, and serves them under names you
+  choose to any app that speaks the OpenAI or Anthropic API.
 Tags:
 - ai
 - gguf

@@ -160,8 +160,9 @@ impl Launcher {
         ];
 
         let is_llama = p.engine == Engine::LlamaCpp;
-        let sees =
-            is_remote || packs::can_see(&p.model) && (p.engine.is_ninfer() || traits.can_see());
+        let is_relic = p.engine == Engine::Relic;
+        let sees = is_remote
+            || !is_relic && packs::can_see(&p.model) && (p.engine.is_ninfer() || traits.can_see());
         let drafting = if is_llama && traits.drafters().len() == 1 {
             fixed_row("Drafting", "This model has no layers or draft model for it")
         } else if p.effective_drafter() == p.drafter {
@@ -176,6 +177,8 @@ impl Launcher {
                 "Vision",
                 "Text only: there is no image reader (mmproj file) for this model",
             )
+        } else if is_relic {
+            fixed_row("Vision", "strata-relic only reads text")
         } else {
             fixed_row("Vision", "This model only reads text")
         };
@@ -184,6 +187,8 @@ impl Launcher {
             (p.engine != Engine::NinferAll).then_some(drafting),
             Some(if is_basalt && traits.has_one_slot() {
                 fixed_row("Requests at once", "This model answers one at a time")
+            } else if is_relic {
+                fixed_row("Requests at once", "strata-relic answers one at a time")
             } else {
                 ui::row(
                     "Requests at once",

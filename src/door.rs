@@ -18,6 +18,7 @@ use async_channel::Sender;
 use serde_json::json;
 
 use crate::{
+    live::{self, Live},
     relay::{self, Counted, PATIENCE, Side, TICK},
     remote::{self, Remote},
     request,
@@ -73,7 +74,7 @@ impl Line {
 
 /// The first one also gets what names no model that is known.
 #[derive(Default)]
-struct State(Mutex<Vec<Line>>, OnceLock<Arc<Watch>>);
+struct State(Mutex<Vec<Line>>, OnceLock<Arc<Watch>>, OnceLock<Arc<Live>>);
 
 impl State {
     /// A panic elsewhere leaves nothing half done in it.
@@ -102,6 +103,11 @@ impl State {
     fn watched(&self, path: &str) -> Option<Arc<Entry>> {
         let watch = self.1.get().filter(|watch| watch.is_on())?;
         Some(Arc::new(watch.begin(path)))
+    }
+
+    /// Show a request in the live window, if that is open.
+    fn live(&self, path: &str, head: &str) -> Option<Arc<live::Entry>> {
+        self.2.get()?.begin(path, head).map(Arc::new)
     }
 
     fn id_for(&self, name: Option<&str>) -> String {
@@ -191,9 +197,10 @@ impl Door {
         self.port
     }
 
-    /// Tell `watch` of the requests while it is on.
-    pub fn show_to(&self, watch: &Arc<Watch>) {
+    /// Tell `watch` and `live` of the requests while they are on.
+    pub fn show_to(&self, watch: &Arc<Watch>, live: &Arc<Live>) {
         let _ = self.state.1.set(watch.clone());
+        let _ = self.state.2.set(live.clone());
     }
 
     /// The models from now on, the one for all other names first.
@@ -352,15 +359,20 @@ fn serve(
     } else {
         None
     };
+    let live = is_work.then(|| state.live(path, &head)).flatten();
     let refuse = |client: &mut TcpStream, status: &str, why: &str| {
         // Before the app hears of it, so that it is there when it does.
         if let Some(entry) = &entry {
             entry.refused(status, why);
         }
+        if let Some(live) = &live {
+            live.refused(why);
+        }
         relay::refuse(client, status, why);
     };
     // One that is watched also has to be the only one on its connection.
-    let is_routed = state.is_routed() || entry.is_some();
+    let is_seen = entry.is_some() || live.is_some();
+    let is_routed = state.is_routed() || is_seen;
     let mut named = None;
     if is_routed && is_work {
         body = match request::read_body(&mut client, &head, body, closed)? {
@@ -377,6 +389,9 @@ fn serve(
     if let Some(entry) = &entry {
         let asked = named.as_ref().map(|(name, _)| name.clone());
         entry.is_for(asked, &id, body.len());
+    }
+    if let Some(live) = &live {
+        live.is_for(&id, &body);
     }
 
     if asks == Asks::Models && (is_routed || to() == Some(To::Nowhere)) {
@@ -405,7 +420,7 @@ fn serve(
     }
 
     // With several, each request has a connection of its own.
-    let has_own = state.is_routed() || entry.is_some();
+    let has_own = state.is_routed() || is_seen;
     let _busy = (is_work && has_own).then(|| Count::new(state, &id, |line| &mut line.busy));
     let length = is_work.then_some(body.len());
     let (engine, head) = match to() {
@@ -468,8 +483,14 @@ fn serve(
         if is_work {
             state.on(&id, |line| line.used = Instant::now());
         }
-        if let Some(entry) = entry.as_ref().filter(|_| side == Side::Engine) {
+        if side == Side::Client {
+            return;
+        }
+        if let Some(entry) = &entry {
             entry.got(piece);
+        }
+        if let Some(live) = &live {
+            live.got(piece);
         }
     };
     moved(Side::Client, &[]);
@@ -671,7 +692,7 @@ mod tests {
         let (wakes, _woken) = async_channel::unbounded();
         let door = Door::open(0, wakes).unwrap();
         let watch = Arc::<Watch>::default();
-        door.show_to(&watch);
+        door.show_to(&watch, &Arc::default());
         let route = |to| Route {
             id: "mine".into(),
             context: 9,

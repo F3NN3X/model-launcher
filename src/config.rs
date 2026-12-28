@@ -31,6 +31,7 @@ pub struct Config {
     pub ninfer_dir: PathBuf,
     pub ninfer_all_dir: PathBuf,
     pub llama_dir: PathBuf,
+    pub relic_dir: PathBuf,
     /// The versions in use of the engines that the app installed. For the others
     /// the user's own copies above are used.
     pub managed: Vec<Managed>,
@@ -120,6 +121,7 @@ impl Default for Config {
             ninfer_dir: r"C:\ninfer".into(),
             ninfer_all_dir: r"C:\ninfer-all".into(),
             llama_dir: r"C:\llama.cpp".into(),
+            relic_dir: r"C:\strata-relic".into(),
             managed: Vec::new(),
             models_folder: None,
             // not the engines' own 8080, which many other servers use too.
@@ -176,6 +178,7 @@ impl Config {
             Engine::Ninfer => &self.ninfer_dir,
             Engine::NinferAll => &self.ninfer_all_dir,
             Engine::LlamaCpp => &self.llama_dir,
+            Engine::Relic => &self.relic_dir,
             Engine::Other => Path::new(""),
         }
     }
@@ -208,7 +211,9 @@ impl Config {
 
     /// What the preset's model says about itself; ninfer's do not.
     pub fn traits(&self, preset: &Preset) -> Option<Traits> {
-        let is_silent = preset.engine.is_ninfer() || preset.engine == Engine::Other;
+        // strata-relic runs one kind, so there is nothing to find out.
+        let is_silent =
+            preset.engine.is_ninfer() || matches!(preset.engine, Engine::Relic | Engine::Other);
         if is_silent || preset.model.is_empty() {
             return None;
         }
@@ -226,18 +231,19 @@ impl Config {
     }
 
     /// The file that goes with the model `file`, the most exact if there are
-    /// several: its n-gram table for NInfer-all, its image reader for llama.cpp.
+    /// several: its n-gram table for NInfer-all and strata-relic, its image reader for llama.cpp.
     pub fn companion(&self, engine: Engine, file: &str) -> Option<PathBuf> {
         self.helper(engine, file, |helper| !packs::is_draft(helper))
     }
 
-    /// The file with a small model that guesses ahead for llama.cpp's `file`.
+    /// The file with a small model that guesses ahead for llama.cpp's or
+    /// strata-relic's `file`.
     pub fn draft_model(&self, engine: Engine, file: &str) -> Option<PathBuf> {
         self.helper(engine, file, packs::is_draft)
     }
 
     fn helper(&self, engine: Engine, file: &str, is: fn(&str) -> bool) -> Option<PathBuf> {
-        if !matches!(engine, Engine::NinferAll | Engine::LlamaCpp) {
+        if !matches!(engine, Engine::NinferAll | Engine::LlamaCpp | Engine::Relic) {
             return None;
         }
         self.model_dirs(engine)

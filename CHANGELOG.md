@@ -6,6 +6,8 @@ What has changed in Model Launcher. The format follows [Keep a Changelog](https:
 
 ### Added
 
+- **strata-relic** for Qwen4 35B GSQ-RCO with DFlash 2. The app installs it with the server it needs, and prepares the model at the first start
+- **Live window**: a small window with the question, the answer as it is written, the log, the speed and the video memory. It reads requests only while it is open, and saves nothing
 - Guides in `docs`, this changelog, and a shorter README
 - Releases tell what is new, from this changelog
 

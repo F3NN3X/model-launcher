@@ -35,6 +35,7 @@ mod guide;
 mod help_page;
 mod hub_fit;
 mod hub_page;
+mod live_window;
 mod log_page;
 mod model_updates;
 mod models_page;
@@ -125,6 +126,7 @@ pub struct Launcher {
     /// In the order of [`App::ALL`](apps::App::ALL).
     app_states: [apps::State; 6],
     page: Page,
+    live_window: live_window::Handle,
     fields: Fields,
     _subscriptions: Vec<Subscription>,
 }
@@ -190,6 +192,7 @@ impl Launcher {
             starts_with_windows: startup::enabled(),
             app_states: [const { apps::State::NotFound }; 6],
             page: Page::Preset,
+            live_window: None,
             fields,
             _subscriptions: subs,
         };
@@ -459,7 +462,7 @@ impl Launcher {
         };
         if light != ui::is_light() {
             ui::apply_theme(light, cx);
-            window.refresh();
+            cx.refresh_windows();
         }
     }
 

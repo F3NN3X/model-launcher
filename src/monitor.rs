@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::{AppContext as _, Context, Task};
+use gpui_kit::{AppContext as _, Context, SharedString, Task};
 use nvml_wrapper::Nvml;
 
 use crate::{fit::Pc, system};
@@ -49,6 +49,13 @@ fn read_pc(nvml: &Nvml) -> Option<Pc> {
     })
 }
 
+/// Without the maker's part of it, which every card has.
+fn card_name(nvml: &Nvml) -> Option<SharedString> {
+    let name = nvml.device_by_index(0).ok()?.name().ok()?;
+    let short = name.trim_start_matches("NVIDIA ");
+    Some(short.trim_start_matches("GeForce ").to_string().into())
+}
+
 /// Rounded as it is shown, so the window is only drawn again for a change.
 fn tenths(value: f64) -> f64 {
     (value * 10.).round() / 10.
@@ -56,6 +63,8 @@ fn tenths(value: f64) -> f64 {
 
 pub struct Monitor {
     memory: Memory,
+    /// The name of the first card, such as "RTX 5090".
+    card: Option<SharedString>,
     /// Whether it has looked at the card at all.
     ready: bool,
     _poll: Task<()>,
@@ -65,7 +74,14 @@ impl Monitor {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let poll = cx.spawn(async move |this, cx| {
             // Loading NVIDIA's library takes a moment.
-            let mut nvml = cx.background_spawn(async { Nvml::init().ok() }).await;
+            let (mut nvml, card) = cx
+                .background_spawn(async {
+                    let nvml = Nvml::init().ok();
+                    let card = nvml.as_ref().and_then(card_name);
+                    (nvml, card)
+                })
+                .await;
+            let _ = this.update(cx, |this, _| this.card = card);
             loop {
                 let (memory, back) = cx
                     .background_spawn(async move { (Memory::read(nvml.as_ref()), nvml) })
@@ -86,6 +102,7 @@ impl Monitor {
         });
         Self {
             memory: Memory::default(),
+            card: None,
             ready: false,
             _poll: poll,
         }
@@ -93,6 +110,10 @@ impl Monitor {
 
     pub fn is_ready(&self) -> bool {
         self.ready
+    }
+
+    pub fn card(&self) -> Option<&SharedString> {
+        self.card.as_ref()
     }
 
     pub fn memory(&self) -> Memory {

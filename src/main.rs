@@ -22,6 +22,7 @@ mod hub;
 mod instance;
 mod jobs;
 mod launch;
+mod live;
 mod monitor;
 mod origins;
 mod packs;

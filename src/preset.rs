@@ -42,6 +42,13 @@ impl Choice for ContextSize {
                 Self(524_288),
                 Self(NATIVE_CONTEXT),
             ],
+            Engine::Relic => &[
+                Self(32_768),
+                Self(65_536),
+                Self(131_072),
+                Self(262_144),
+                Self(524_288),
+            ],
             Engine::LlamaCpp | Engine::Other => &[
                 Self(8_192),
                 Self(16_384),
@@ -151,6 +158,7 @@ impl Choice for Kv {
         match engine {
             Engine::Basalt => &[Self::Nvfp4, Self::Int8, Self::Fp16, Self::K8v4],
             Engine::LlamaCpp => &[Self::Q8, Self::F16, Self::Q4],
+            Engine::Relic => &[Self::Q4, Self::K8v4, Self::Int8, Self::Fp16],
             _ => &[Self::K8v4, Self::Nvfp4, Self::Fp8, Self::Int8, Self::Bf16],
         }
     }
@@ -194,6 +202,7 @@ impl Choice for Kv {
             (Self::Fp8, _) => "8-bit floats for keys and values",
             (Self::F16, _) => "The most exact, and the largest",
             (Self::Q8, _) => "Half the memory for a tiny quality cost",
+            (Self::Q4, Engine::Relic) => "Smallest, and what the engine was measured with",
             (Self::Q4, _) => "Smallest; long conversations can get worse",
             (Self::Auto, _) => "Basalt picks it",
             (Self::Bf16, _) => "Uncompressed; above 150,000 tokens nvfp4 is used instead",
@@ -210,8 +219,11 @@ pub enum Vision {
 }
 
 impl Choice for Vision {
-    fn options(_: Engine) -> &'static [Self] {
-        &[Self::Dynamic, Self::Off]
+    fn options(engine: Engine) -> &'static [Self] {
+        match engine {
+            Engine::Relic => &[Self::Off],
+            _ => &[Self::Dynamic, Self::Off],
+        }
     }
 
     fn label(self) -> &'static str {
@@ -249,6 +261,7 @@ impl Choice for Drafter {
         match engine {
             Engine::Basalt => &[Self::Dflash2, Self::Mtp, Self::Off],
             Engine::LlamaCpp => &[Self::File, Self::Off, Self::Mtp],
+            Engine::Relic => &[Self::Dflash2, Self::Off],
             _ => &[Self::Mtp, Self::Dflash2],
         }
     }
@@ -274,6 +287,9 @@ impl Choice for Drafter {
         match (self, engine) {
             (Self::Own, _) => "Faster; the drafter that Basalt has for this model",
             (Self::Dflash2, Engine::Basalt) => "Fastest, most of all on code, JSON and tool calls",
+            (Self::Dflash2, Engine::Relic) => {
+                "Much faster; takes the DFlash 2 file from the Models page"
+            }
             (Self::Dflash2, _) => "Faster when much of the prompt is cached",
             (Self::Mtp, Engine::Basalt) => "Faster than no drafting, slower than DFlash 2",
             (Self::File, _) => "Fastest; the draft model that is here takes some video memory",
@@ -446,6 +462,14 @@ impl Preset {
                     ..fresh
                 };
             }
+            Engine::Relic => {
+                return Self {
+                    context: ContextSize(131_072),
+                    kv: Kv::Q4,
+                    vision: Vision::Off,
+                    ..fresh
+                };
+            }
             Engine::Other => {
                 return Self {
                     context: ContextSize(32_768),
@@ -529,7 +553,9 @@ impl Preset {
     }
 
     pub fn has_vision(&self) -> bool {
-        self.vision == Vision::Dynamic && packs::can_see(&self.model)
+        self.vision == Vision::Dynamic
+            && self.engine != Engine::Relic
+            && packs::can_see(&self.model)
     }
 }
 

@@ -12,7 +12,7 @@ use super::Launcher;
 use crate::{
     engine::Engine,
     engines, files, packs, report, system, ui, updates,
-    usage::{self, Period, Sum},
+    usage::{self, Period, Sum, grouped},
 };
 
 /// What can be looked back on, in days.
@@ -136,7 +136,7 @@ impl Launcher {
         lines.push(format!("\nLog, last {LOG_LINES} lines:"));
         let log = server.log();
         let skipped = log.len().saturating_sub(LOG_LINES);
-        lines.extend(log.iter().skip(skipped).map(|line| line.to_string()));
+        lines.extend(log.iter().skip(skipped).map(|line| line.text.to_string()));
         report::redact(&lines.join("\n"), &files::home())
     }
 }
@@ -186,17 +186,4 @@ fn short(count: u64) -> String {
         10_000..1_000_000 => format!("{:.0}k", count as f64 / 1e3),
         _ => format!("{:.1}M", count as f64 / 1e6),
     }
-}
-
-/// 1234 as "1,234".
-fn grouped(count: u64) -> String {
-    let digits = count.to_string();
-    let mut out = String::new();
-    for (ix, digit) in digits.chars().enumerate() {
-        if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }

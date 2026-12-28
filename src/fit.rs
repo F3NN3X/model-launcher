@@ -91,12 +91,12 @@ pub fn judge(
     let weights = bytes.saturating_sub(table_inside(engine, &name, bytes));
     let experts = has_experts(&name);
     // Of Basalt's mixtures only this one must be on the card as a whole.
-    let can_use_ram = engine == Engine::LlamaCpp
+    let can_use_ram = matches!(engine, Engine::LlamaCpp | Engine::Relic)
         || experts
             && match engine {
                 Engine::Basalt => !name.contains("qwen3.6-35b-a3b"),
                 Engine::Ninfer => false,
-                Engine::NinferAll | Engine::LlamaCpp | Engine::Other => true,
+                _ => true,
             };
     let doubt = made_for_another(engine, &name, pc);
     let with_ram = pc.vram + pc.ram.saturating_sub(RAM_SPARE);
@@ -150,7 +150,9 @@ fn memory_of(preset: &Preset, bytes: u64) -> Option<u64> {
     let engine = preset.engine;
     let name = preset.model.to_lowercase().replace('_', "-");
     // llama.cpp keeps in RAM what does not fit.
-    if engine == Engine::LlamaCpp || engine != Engine::Ninfer && has_experts(&name) {
+    if matches!(engine, Engine::LlamaCpp | Engine::Relic)
+        || engine != Engine::Ninfer && has_experts(&name)
+    {
         return None;
     }
     let weights = bytes.saturating_sub(table_inside(engine, &name, bytes));
@@ -235,6 +237,9 @@ fn card_suits(engine: Engine, pc: Pc) -> Result<(), &'static str> {
         Engine::Ninfer if pc.compute != (12, 0) || pc.vram < 30 * GIB => {
             Err("ninfer needs an RTX 5090")
         }
+        Engine::Relic if pc.compute < (7, 5) => {
+            Err("strata-relic needs an RTX 20 or GTX 16 card or newer")
+        }
         Engine::NinferAll if pc.compute.0 < 6 => Err("NInfer-all needs a GTX 10 card or newer"),
         _ => Ok(()),
     }
@@ -242,6 +247,9 @@ fn card_suits(engine: Engine, pc: Pc) -> Result<(), &'static str> {
 
 /// Why a model that has the right size may still not run.
 fn made_for_another(engine: Engine, name: &str, pc: Pc) -> Option<&'static str> {
+    if engine == Engine::Relic && !name.contains("gsq-rco") {
+        return Some("strata-relic was only measured with the GSQ-RCO versions");
+    }
     if engine == Engine::Ninfer && ["3090", "4090"].iter().any(|card| name.contains(card)) {
         return Some("Made for another card's version of ninfer");
     }
@@ -250,8 +258,8 @@ fn made_for_another(engine: Engine, name: &str, pc: Pc) -> Option<&'static str> 
 }
 
 fn table_inside(engine: Engine, name: &str, bytes: u64) -> u64 {
-    // NInfer-all has them in files of their own, and llama.cpp's differ in size.
-    if matches!(engine, Engine::NinferAll | Engine::LlamaCpp) {
+    // NInfer-all and strata-relic have them in files of their own, and llama.cpp's differ in size.
+    if matches!(engine, Engine::NinferAll | Engine::LlamaCpp | Engine::Relic) {
         return 0;
     }
     TABLES

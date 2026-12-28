@@ -122,6 +122,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "Fastest settings",
             "Usage",
             "Watching requests",
+            "The live window",
         ],
     ),
     (
@@ -342,6 +343,7 @@ pub const TOPICS: &[Topic] = &[
                 "Basalt and ninfer offer DFlash 2 and MTP. Which is faster depends on the model, and **Fastest settings** can find out.",
                 "llama.cpp can use layers that some models have for it, or a draft model in a file of its own",
                 "NInfer-all decides by itself and has no setting",
+                "strata-relic has DFlash 2, from a file that is downloaded with the model",
             ]),
             Text(
                 "A draft model for llama.cpp is a small .gguf file with dflash, dspark or eagle3 in its name, or mtp- before it. Put it in the same folder as the model it was made for, with the same name otherwise, and choose it under **Drafting**. Some only work with one version of llama.cpp.",
@@ -380,6 +382,9 @@ pub const TOPICS: &[Topic] = &[
             ]),
             Text(
                 "llama.cpp decides by itself how much of a model goes on the card. The rest runs from RAM, which is slower.",
+            ),
+            Text(
+                "strata-relic keeps as much of its table in RAM as there is room for, which can be most of the RAM. With --ple-ram-heads 0 under **Extra options** it reads the table from the SSD.",
             ),
         ],
         places: &[
@@ -543,7 +548,7 @@ pub const TOPICS: &[Topic] = &[
         about: "Where the model files are, and using one folder for all",
         blocks: &[
             Text(
-                "Each engine has its own folder for models. With **One folder for all models** you choose one place, such as D:\\models, and each engine gets a folder in it: basalt, ninfer, ninfer-all and llama.cpp.",
+                "Each engine has its own folder for models. With **One folder for all models** you choose one place, such as D:\\models, and each engine gets a folder in it: basalt, ninfer, ninfer-all, llama.cpp and strata-relic.",
             ),
             List(&[
                 "**Move them here** moves the models you have to the new folder. Until then they are used from where they were.",
@@ -611,6 +616,7 @@ pub const TOPICS: &[Topic] = &[
                 "ninfer runs Qwen3.8 and Qwen3.6 as .ninfer files",
                 "NInfer-all is a fork of ninfer that also runs Qwen4 and DeepSeek",
                 "llama.cpp runs .gguf files on almost any card, or without one. It has the most models by far.",
+                "strata-relic runs one model, Qwen4 35B in its GSQ-RCO version, on NVIDIA cards from the RTX 20 and GTX 16 on. It reads text only and answers one request at a time.",
             ]),
             Text(
                 "With an NVIDIA card of the 50 series, start with Basalt. With any other card, or for a model that only exists as .gguf, take llama.cpp. You can install several and use them side by side.",
@@ -867,11 +873,35 @@ pub const TOPICS: &[Topic] = &[
                 "Cut off means that the answer came to the limit that the app or the context gave",
             ]),
             Text(
-                "Nothing is saved, and it is off again when you close the app. What was asked or answered is not looked at, but an error may quote a part of it.",
+                "Nothing is saved, and it is off again when you close the app. The list does not hold what was asked or answered, but an error may quote a part of it.",
             ),
         ],
         places: &[("Watch requests", Place::Requests)],
-        related: &["Context", "Requests at once", "When something goes wrong"],
+        related: &["The live window", "Context", "When something goes wrong"],
+    },
+    Topic {
+        title: "The live window",
+        about: "A small window that shows what the model writes",
+        blocks: &[
+            Text(
+                "**Live window** in the bar at the bottom, or in the menu of the tray icon, opens it. It shows the last question and the answer while it is written, with the log below, and the speed, the tokens, the time and the video memory in use.",
+            ),
+            List(&[
+                "It works with every engine, for the apps that use the address of Model Launcher",
+                "Half a minute after an answer the log takes its place, until the next request",
+                "**Hide the log** leaves more room for the answer",
+                "The number of tokens is an estimate until the answer is complete",
+            ]),
+            Text(
+                "Questions and answers are only read while the window is open. They are kept in memory, never saved, and gone when you close it.",
+            ),
+        ],
+        places: &[("Server log", Place::Log)],
+        related: &[
+            "Watching requests",
+            "The bar at the bottom",
+            "What is stored where",
+        ],
     },
     Topic {
         title: "When something goes wrong",
@@ -953,6 +983,7 @@ pub const TOPICS: &[Topic] = &[
             List(&[
                 "Settings and presets are in %LOCALAPPDATA%\\ModelLauncher\\config.toml. If that file cannot be read, it is left as it is and the window says what is wrong with it.",
                 "Engines that the app installed are beside it, in the folder engines",
+                "strata-relic makes a copy of its model at the first start, in the folder prepared beside the model. It takes about 14 GB more.",
                 "The Hugging Face token, the key for other devices and keys of other servers are in Windows' Credential Manager",
                 "The app asks GitHub for new versions of itself and the engines, and Hugging Face for models and newer versions of yours",
             ]),

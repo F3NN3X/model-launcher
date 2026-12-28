@@ -122,6 +122,11 @@ const RENAMED: &[(&str, &str, &str)] = &[
         "SC117-Qwen4-35B-A3B-abliterated-NVFP4.basalt",
     ),
     (
+        "KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2",
+        "stage1_bf16.pack",
+        "Qwen4-35B-A3B-DFlash2.pack",
+    ),
+    (
         "knoopx/Swift-Qwen3.8-27B-NInfer",
         "Swift-Qwen3.8-27b-nvfp4-w8g32-q4g64-q5g64-q6g64-bf16.v3.ninfer",
         "swift_qwen3_8_27b_nvfp4.ninfer",
@@ -167,10 +172,40 @@ pub fn can_see(file: &str) -> bool {
 
 /// Whether the file, given with or without its folder, is one `engine` uses.
 pub fn is_for(engine: Engine, path: &str) -> bool {
+    if engine == Engine::Relic {
+        return is_for_relic(path);
+    }
     Path::new(path)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case(engine.extension()))
         && (engine != Engine::LlamaCpp || !is_helper(path))
+}
+
+/// strata-relic runs one model, in many versions, and takes its n-gram table and
+/// draft model from files with extensions of their own.
+fn is_for_relic(path: &str) -> bool {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = file.to_lowercase();
+    let is_its = plain_name(&lower).contains("qwen4-35b-a3b");
+    match lower.rsplit_once('.') {
+        Some((_, "gguf")) => is_its && !is_helper(file) && !is_projector(file) && !is_draft(file),
+        Some((_, "gguf_file")) => is_its && table_mark(&lower).is_some(),
+        Some((_, "pack")) => is_draft(file) && is_its || RENAMED.iter().any(|r| r.1 == file),
+        _ => false,
+    }
+}
+
+/// Where strata-relic keeps its own copy of the model at `path`, which it makes
+/// at the first start; see `relic.py`.
+pub fn prepared(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default();
+    path.with_file_name("prepared").join(stem)
+}
+
+/// The size of that copy; 0 without one.
+pub fn prepared_bytes(path: &Path) -> u64 {
+    let copy = prepared(path).join("trunk40.gguf");
+    copy.metadata().map_or(0, |meta| meta.len())
 }
 
 /// Whether the `.gguf` file only helped to make others, or is a later part of a
@@ -245,8 +280,9 @@ pub fn is_projector(file: &str) -> bool {
 /// Whether it is a small model that guesses ahead for another.
 pub fn is_draft(file: &str) -> bool {
     let file = file.to_lowercase();
-    file.ends_with(".gguf")
-        && (file.starts_with(MTP) || DRAFTS.iter().any(|mark| file.contains(mark)))
+    let is_named = file.starts_with(MTP) || DRAFTS.iter().any(|mark| file.contains(mark));
+    // Those of strata-relic have an extension of their own.
+    file.ends_with(".pack") || is_named && file.ends_with(".gguf")
 }
 
 /// Whether it holds the MTP layers of another, which llama.cpp has to be told.
@@ -302,10 +338,11 @@ pub fn is_table(file: &str) -> bool {
     table_mark(&file.to_lowercase()).is_some() || is_projector(file) || is_draft(file)
 }
 
-/// Whether NInfer-all refuses the model without an n-gram table in another
-/// file. ninfer and Basalt have it in the model's own.
+/// Whether NInfer-all or strata-relic refuses the model without an n-gram table
+/// in another file. ninfer and Basalt have it in the model's own.
 pub fn needs_table(engine: Engine, file: &str) -> bool {
-    engine == Engine::NinferAll && file.to_lowercase().starts_with("qwen4")
+    engine == Engine::Relic
+        || engine == Engine::NinferAll && file.to_lowercase().starts_with("qwen4")
 }
 
 /// Whether `table`, which only goes with a model, is for `file`: what comes before
@@ -486,6 +523,24 @@ mod tests {
         assert!(!is("M-00002-of-00003.gguf") && !is("imatrix_unsloth.gguf") && !is("M.basalt"));
         assert_eq!(part("Model-1-of-a-kind.gguf"), None);
         assert_eq!(part("M-00001-of-00003.basalt"), None);
+    }
+
+    #[test]
+    fn strata_relic_takes_its_three_kinds_of_file() {
+        let is = |path| is_for(Engine::Relic, path);
+        let model = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
+        let table = "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file";
+        assert!(is(model) && is(table) && is("strata/stage1_bf16.pack"));
+        assert!(!is("Qwen3.8-27B-Q4_K_M.gguf") && !is("strata/stage2_dreal_bf16.pack"));
+        assert!(!is("mmproj-Qwen4-35B-A3B-BF16.gguf") && !is("mtp-Qwen4-35B-A3B-Q8_0.gguf"));
+        assert!(!is("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"));
+
+        let repo = "KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2";
+        let draft = local_name(repo, "strata/stage1_bf16.pack").unwrap();
+        assert!(is(&draft) && is_draft(&draft) && table_fits(&draft, model));
+        let table = local_name("unsloth/Qwen4-35B-A3B-GGUF", table).unwrap();
+        assert!(is_table(&table) && !is_draft(&table) && table_fits(&table, model));
+        assert!(needs_table(Engine::Relic, model) && !is_table(model));
     }
 
     #[test]

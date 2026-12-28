@@ -2,6 +2,7 @@
 
 use std::{
     collections::VecDeque,
+    ops::Range,
     time::{Duration, Instant},
 };
 
@@ -14,7 +15,7 @@ use crate::{
     engine::Engine,
     launch::Launch,
     process::{Event, Process},
-    remote,
+    remote, system,
     usage::{self, Reader, Request},
 };
 
@@ -44,6 +45,16 @@ pub enum Status {
     Stopping,
     /// It could not start, or ended by itself.
     Failed(SharedString),
+}
+
+/// A line of the log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    /// When it was printed, as "14:03:22".
+    pub at: String,
+    pub text: SharedString,
+    /// It is from the live window, about a request, and not from the engine.
+    pub is_note: bool,
 }
 
 /// What to do once the running server is gone.
@@ -77,7 +88,11 @@ pub struct Server {
     /// Requests that were done since they were last asked for.
     done: Vec<Request>,
     reader: Reader,
-    log: VecDeque<SharedString>,
+    /// When the last of [`Health::requests`] came that is in `done`.
+    counted: f64,
+    log: VecDeque<Line>,
+    /// How many lines there were before those in `log`, since the app started.
+    gone: usize,
     /// The log's scroll position; it follows the end until scrolled up.
     log_list: ListState,
 }
@@ -93,7 +108,9 @@ impl Server {
             crash: None,
             done: Vec::new(),
             reader: Reader::default(),
+            counted: 0.,
             log: VecDeque::new(),
+            gone: 0,
             log_list,
         }
     }
@@ -125,8 +142,19 @@ impl Server {
         self.speed.map(|(speed, _)| speed)
     }
 
-    pub fn log(&self) -> &VecDeque<SharedString> {
+    pub fn log(&self) -> &VecDeque<Line> {
         &self.log
+    }
+
+    /// The numbers of the lines in the log. A line keeps its own for good.
+    pub fn log_span(&self) -> Range<usize> {
+        self.gone..self.gone + self.log.len()
+    }
+
+    /// Add a line about a request.
+    pub fn note(&mut self, text: String, cx: &mut Context<Self>) {
+        self.push(text, true);
+        cx.notify();
     }
 
     pub fn log_list(&self) -> &ListState {
@@ -162,7 +190,10 @@ impl Server {
         let (events, received) = async_channel::unbounded();
         let process = match launch.remote {
             Some(_) => None,
-            None => match Process::spawn(&launch, events) {
+            None => match launch
+                .prepare()
+                .and_then(|()| Ok(Process::spawn(&launch, events)?))
+            {
                 Ok(process) => Some(process),
                 Err(err) => return self.refuse(format!("{name} could not be started: {err}"), cx),
             },
@@ -318,7 +349,9 @@ impl Server {
     fn exit_reason(&self, engine: Engine, code: Option<i32>, was_ready: bool) -> String {
         let name = engine.name();
         // Not one from a server before this one.
-        let own = self.log.iter().rev().take_while(|line| *line != AGAIN);
+        let lines = self.log.iter().rev().filter(|line| !line.is_note);
+        let own = lines.map(|line| &line.text);
+        let own = own.take_while(|line| *line != AGAIN);
         let error = own.into_iter().find_map(|line| {
             let (_, error) = line
                 .split_once("error: ")
@@ -352,6 +385,13 @@ impl Server {
             self.speed = None;
         }
         if let Some(health) = health {
+            for (at, request) in &health.requests {
+                if *at > self.counted {
+                    self.counted = *at;
+                    self.done.push(*request);
+                    cx.notify();
+                }
+            }
             self.status = next_status(&self.status, &health);
             if let Some(running) = &mut self.running {
                 running.was_ready |= self.status == Status::Ready;
@@ -363,18 +403,28 @@ impl Server {
     }
 
     fn clear_log(&mut self) {
+        self.gone += self.log.len();
         self.log.clear();
         self.log_list.reset(0);
         self.log_list.set_follow_mode(FollowMode::Tail);
     }
 
     fn push_line(&mut self, line: String) {
+        self.push(line, false);
+    }
+
+    fn push(&mut self, text: String, is_note: bool) {
         if self.log.len() == LOG_LINES {
             self.log.pop_front();
+            self.gone += 1;
             self.log_list.splice(0..1, 0);
         }
         let end = self.log.len();
-        self.log.push_back(line.into());
+        self.log.push_back(Line {
+            at: system::local_time(),
+            text: text.into(),
+            is_note,
+        });
         self.log_list.splice(end..end, 1);
     }
 }
@@ -407,12 +457,15 @@ struct Health {
     #[serde(default)]
     loading: bool,
     percent: Option<f32>,
-    /// Tokens per second now, from Basalt's `GET /metrics`.
+    /// Tokens per second now, from the `GET /metrics` of Basalt and Strata.
     #[serde(skip)]
     speed: Option<f32>,
     /// Whether `speed` was asked for, so that `None` means idle.
     #[serde(skip)]
     has_speed: bool,
+    /// The last requests, with when each came, where the log does not tell.
+    #[serde(skip)]
+    requests: Vec<(f64, Request)>,
 }
 
 fn yes() -> bool {
@@ -428,6 +481,24 @@ fn basalt_speed(metrics: &str) -> Option<f32> {
         .map(|speed| speed as f32)
 }
 
+/// The last requests in Strata's answer, the oldest first.
+fn strata_requests(metrics: &str) -> Vec<(f64, Request)> {
+    let metrics: serde_json::Value = serde_json::from_str(metrics).unwrap_or_default();
+    let requests = metrics["requests"].as_array();
+    let read = |request: &serde_json::Value| {
+        let done = Request {
+            prompt: request["prompt_tokens"].as_u64()?,
+            cached: request["reused"].as_u64().unwrap_or(0),
+            written: request["output_tokens"].as_u64()?,
+            speed: request["decode_tok_s"].as_f64(),
+        };
+        Some((request["time"].as_f64()?, done))
+    };
+    let mut found: Vec<_> = requests.into_iter().flatten().filter_map(read).collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found
+}
+
 /// The speed in ninfer's `throughput | 5.0s | decode 150.5 tok/s (754 tok) | …`.
 fn ninfer_speed(line: &str) -> Option<f32> {
     let (_, rates) = line.split_once(" throughput | ")?;
@@ -441,12 +512,17 @@ fn ask_health(agent: &ureq::Agent, url: &str, engine: Engine) -> Option<Health> 
         answer.body_mut().read_to_string().ok()
     };
     let health: Health = serde_json::from_str(&get("/health")?).ok()?;
-    if engine != Engine::Basalt || !health.loaded {
+    if !matches!(engine, Engine::Basalt | Engine::Relic) || !health.loaded {
         return Some(health);
     }
+    let metrics = get("/metrics").unwrap_or_default();
     Some(Health {
-        speed: get("/metrics").as_deref().and_then(basalt_speed),
+        speed: basalt_speed(&metrics),
         has_speed: true,
+        requests: match engine {
+            Engine::Relic => strata_requests(&metrics),
+            _ => Vec::new(),
+        },
         ..health
     })
 }
@@ -537,6 +613,15 @@ mod tests {
         assert_eq!(basalt_speed(busy), Some(713.));
         let idle = r#"{"live":{"state":"idle","tok_s":713.0}}"#;
         assert_eq!(basalt_speed(idle), None);
+        let metrics = r#"{"requests":[{"time":5.5,"prompt_tokens":40,"reused":8,"output_tokens":600,"decode_tok_s":126.8}]}"#;
+        let request = Request {
+            prompt: 40,
+            cached: 8,
+            written: 600,
+            speed: Some(126.8),
+        };
+        assert_eq!(strata_requests(metrics), [(5.5, request)]);
+        assert!(strata_requests("").is_empty());
     }
 
     #[test]
@@ -582,7 +667,8 @@ mod tests {
             server.push_line(n.to_string());
         }
         assert_eq!(server.log.len(), LOG_LINES);
-        assert_eq!(server.log[0], "2");
+        assert_eq!(server.log[0].text, "2");
+        assert_eq!(server.log_span(), 2..LOG_LINES + 2);
         assert_eq!(server.log_list.item_count(), LOG_LINES);
     }
 }

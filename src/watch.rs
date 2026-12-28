@@ -244,7 +244,7 @@ fn late_error(text: &str) -> Option<String> {
 }
 
 /// The words of an error, or else the start of what came.
-fn error_in(text: &str) -> String {
+pub fn error_in(text: &str) -> String {
     let message = last_value(text, "message").and_then(|rest| {
         let mut values = serde_json::Deserializer::from_str(rest).into_iter::<String>();
         values.next()?.ok()

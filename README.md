@@ -24,6 +24,7 @@ Pick a preset, press *Start server*, and any app that speaks the OpenAI or Anthr
 - [Code search](docs/serving.md#code-search) with an embedding model beside the one you chat with
 - [Other devices](docs/serving.md#other-devices) in your network can use the model, with a key
 - [Shows why an app is slow or fails](docs/settings.md#activity), without saving what was asked
+- [Live window](docs/settings.md#the-live-window) with the answer as it is written, the log, the speed and the video memory
 - Help inside the app for every feature, with a search
 
 ## Engines
@@ -32,6 +33,7 @@ Pick a preset, press *Start server*, and any app that speaks the OpenAI or Anthr
 - [ninfer-windows](https://github.com/natpate/ninfer-windows), for `.ninfer` models
 - [NInfer-all](https://github.com/iamwavecut/ninfer-all), a fork that also runs Qwen4
 - [llama.cpp](https://github.com/ggml-org/llama.cpp), for `.gguf` models, on any card or without one
+- [strata-relic](https://github.com/KyokoTanaami/strata-relic), for Qwen4 35B GSQ-RCO
 
 A model on a server you already have, such as [Ollama](https://ollama.com), [LM Studio](https://lmstudio.ai) or one on another computer, can be a preset too.
 

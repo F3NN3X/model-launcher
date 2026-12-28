@@ -49,7 +49,7 @@ impl Launcher {
                                 .read(cx)
                                 .log()
                                 .iter()
-                                .map(|line| line.as_ref())
+                                .map(|line| line.text.as_ref())
                                 .collect();
                             let text = lines.join("\n");
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -73,7 +73,8 @@ impl Launcher {
                         .size_full()
                         .child(
                             list(state.clone(), move |ix, _, cx| {
-                                let line = lines.read(cx).log().get(ix).cloned();
+                                let line =
+                                    lines.read(cx).log().get(ix).map(|line| line.text.clone());
                                 ui::text(div(), ui::CAPTION)
                                     .w_full()
                                     .min_h(px(ui::CAPTION.1))

@@ -19,10 +19,10 @@ Changes are saved as you make them and used at the next start. Only the settings
 | Setting | Engines | What it does |
 | --- | --- | --- |
 | Context | all | The most tokens a conversation can hold |
-| Vision | all | Whether the model reads images. On a server that you already have, it only says what apps are told |
+| Vision | all | Whether the model reads images; strata-relic has none that does. On a server that you already have, it only says what apps are told |
 | KV cache | all | How exactly the conversation is kept in video memory |
-| Drafting | Basalt, ninfer, llama.cpp | Guesses tokens ahead to write faster. NInfer-all decides by itself |
-| Requests at once | all | How many answers are written side by side, 1 to 64. More wait for their turn |
+| Drafting | Basalt, ninfer, llama.cpp, strata-relic | Guesses tokens ahead to write faster. NInfer-all decides by itself |
+| Requests at once | all | How many answers are written side by side, 1 to 64. More wait for their turn. strata-relic writes one at a time |
 | N-gram table | Basalt | For Qwen4: read from the SSD, or kept in RAM |
 | RAM limit | Basalt | The most RAM for what does not fit on the card; 0 leaves it to Basalt |
 | Unload when idle | Basalt | Frees the video memory after some time without requests |
@@ -34,15 +34,15 @@ Changes are saved as you make them and used at the next start. Only the settings
 
 ### Context
 
-Up to 32,768 is for chats and too short for coding tools. 131,072 is enough for coding in sessions that are not too long, and 160,000 is just enough for long Claude Code sessions. llama.cpp takes all the memory for it at the start, Basalt only as it fills.
+Up to 32,768 is for chats and too short for coding tools. 131,072 is enough for coding in sessions that are not too long, and 160,000 is just enough for long Claude Code sessions. llama.cpp takes all the memory for it at the start, Basalt only as it fills. strata-relic offers 32,768 to 524,288.
 
 ### KV cache
 
-| Size | Basalt | ninfer, NInfer-all | llama.cpp |
-| --- | --- | --- | --- |
-| Smallest | nvfp4 | nvfp4 | q4_0 |
-| Between | k8v4, int8, fp8 | k8v4, fp8, int8 | q8_0 |
-| Not compressed | fp16 | bf16 | f16 |
+| Size | Basalt | ninfer, NInfer-all | llama.cpp | strata-relic |
+| --- | --- | --- | --- | --- |
+| Smallest | nvfp4 | nvfp4 | q4_0 | q4_0 |
+| Between | k8v4, int8, fp8 | k8v4, fp8, int8 | q8_0 | k8v4, int8 |
+| Not compressed | fp16 | bf16 | f16 | fp16 |
 
 Which of Basalt's are offered depends on the model. A context of 1,048,576 always uses nvfp4, and so does bf16 above 150,000 tokens, because nothing larger fits on a 32 GB card.
 
@@ -51,6 +51,7 @@ Which of Basalt's are offered depends on the model. A context of 1,048,576 alway
 - **Basalt**: DFlash 2, MTP, or the one that Basalt has for the model
 - **ninfer**: MTP works with every model. DFlash 2 is faster when much of the prompt is cached.
 - **llama.cpp**: MTP, for models with layers for it, or a [draft model](models.md#draft-models-and-image-readers) in a file of its own
+- **strata-relic**: DFlash 2, from the [file](models.md#files-of-strata-relic) that goes with the model
 
 ### Sampling and chat template
 

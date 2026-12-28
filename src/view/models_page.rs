@@ -287,6 +287,13 @@ impl Launcher {
         if pack.dir != self.config.models_dir(engine) {
             about.push(format!("in {}", pack.dir.display()));
         }
+        let prepared = match engine {
+            Engine::Relic => packs::prepared_bytes(&pack.path()),
+            _ => 0,
+        };
+        if prepared > 0 {
+            about.push(format!("{} more for the engine's copy", gib(prepared)));
+        }
         let lacks_table = packs::needs_table(engine, &pack.file)
             && !self
                 .tables
@@ -487,7 +494,13 @@ impl Launcher {
         let presets = self.presets_left_without(pack);
         // The first part goes first: while it is in use, none is deleted.
         match packs::files_of(&path).iter().try_for_each(fs::remove_file) {
-            Ok(()) => self.delete_presets(&presets, window, cx),
+            Ok(()) => {
+                // The copy that strata-relic made of it.
+                if pack.engine == Engine::Relic {
+                    let _ = fs::remove_dir_all(packs::prepared(&path));
+                }
+                self.delete_presets(&presets, window, cx)
+            }
             Err(err) => {
                 let note = format!("{} was not deleted: {err}", path.display());
                 window.push_notification(Notification::error(note), cx);

@@ -7,7 +7,7 @@ Install, the first model, starting and stopping, and the tray
 ## What you need
 
 - Windows 10 version 1809 or newer, or Windows 11, on x64
-- A graphics card helps a lot. Basalt and the ninfers need one from NVIDIA; llama.cpp also runs on cards from AMD and Intel, or without one.
+- A graphics card helps a lot. Basalt, the ninfers and strata-relic need one from NVIDIA; llama.cpp also runs on cards from AMD and Intel, or without one.
 - Room on a drive: models take from under 1 GB to well over 100 GB
 
 ## Install
@@ -43,7 +43,7 @@ The bar also shows the speed while a model answers, the video memory in use on t
 
 ## The tray
 
-Closing the window leaves the app and its server running in the tray. Click the icon to get the window back. Its menu starts and stops the server, switches presets, and has *Quit*, which ends the server too.
+Closing the window leaves the app and its server running in the tray. Click the icon to get the window back. Its menu starts and stops the server, switches presets, opens the [live window](settings.md#the-live-window), and has *Quit*, which ends the server too.
 
 Only one copy runs at a time. Starting it again shows the window of the first.
 

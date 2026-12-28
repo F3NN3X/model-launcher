@@ -22,7 +22,7 @@ impl Launcher {
             }));
         let switch = ui::row(
             "Watch requests",
-            Some("Until you close the app. Nothing is saved, and what was asked or answered is not looked at, except for an error".into()),
+            Some("Until you close the app. Nothing is saved, and what was asked or answered is not listed, except for an error".into()),
             Switch::new("watch-requests")
                 .accessibility_label("Watch requests")
                 .checked(watch.is_on())

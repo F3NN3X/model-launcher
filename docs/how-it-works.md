@@ -15,8 +15,9 @@ Model Launcher is one Windows program in Rust. The window is [gpui](https://gith
         checks the key
 ```
 
-- **The door** (`src/door.rs`) holds the public port, so the address stays the same whatever runs behind it. While one model runs, it passes the bytes through without looking into them. With several, with one on another server, or while *Watch requests* is on, it reads the `model` of each request to know where it goes, and gives each a connection of its own.
+- **The door** (`src/door.rs`) holds the public port, so the address stays the same whatever runs behind it. While one model runs, it passes the bytes through without looking into them. With several, with one on another server, or while *Watch requests* or the live window is on, it reads the `model` of each request to know where it goes, and gives each a connection of its own.
 - When a request needs a model that is not loaded, the door holds it, asks the window's side to start the preset, and goes on once the engine answers. It also knows how long nobody has asked for a model, which is what stops idle servers and keeps the PC awake.
+- While the live window is open, the door also hands a copy of each question and answer to `src/live.rs`, which takes the text out of the stream. When it is closed, nothing is copied.
 - **The gate** (`src/gate.rs`) is for other devices. It checks the key in constant time, lets only `/v1/` through, drops headers that an engine could trust by mistake, and passes the rest to the door. It marks requests as coming from elsewhere, as Basalt lets local ones name files on the computer.
 - An engine's port is the first free one from two above the public port.
 
@@ -28,6 +29,7 @@ Model Launcher is one Windows program in Rust. The window is [gpui](https://gith
 - To stop one, the app starts itself for a moment with `--interrupt`, which joins the server's console and presses Ctrl+C there. After 30 seconds it is ended by force.
 - A server that was ready and then ended by itself is started again, but not if that happens again within ten minutes.
 - For a server elsewhere, the app only asks every five seconds whether it is still there. Three misses in a row count as gone.
+- strata-relic's engine only reads and writes token ids. `src/relic.py`, which is part of the program, prepares the model at the first start and then runs the server of Strata in front of the engine.
 
 Presets that share a name take turns in one place, the main server. Each preset with a model id of its own has a server beside it (`src/view/servers.rs`).
 

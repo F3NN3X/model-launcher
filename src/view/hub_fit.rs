@@ -108,7 +108,11 @@ impl Sizes {
 
 /// Both ninfers use the same files.
 fn key(engine: Engine, id: &str) -> String {
-    format!("{}:{id}", engine.extension())
+    match engine {
+        // The same files as llama.cpp, but not all of them.
+        Engine::Relic => format!("relic:{id}"),
+        _ => format!("{}:{id}", engine.extension()),
+    }
 }
 
 pub(super) fn color(fit: Fit) -> Hsla {

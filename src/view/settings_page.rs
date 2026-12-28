@@ -228,6 +228,11 @@ impl Launcher {
                 Some(release(Engine::LlamaCpp)),
                 folder("browse-llama", "llama.cpp folder", &f.llama_dir),
             )),
+            Some(ui::row(
+                "strata-relic",
+                Some("The unpacked release, with Strata's server in its folder “control”".into()),
+                folder("browse-relic", "strata-relic folder", &f.relic_dir),
+            )),
         ];
         ui::card(rows.into_iter().flatten())
     }
@@ -260,6 +265,11 @@ impl Launcher {
             } else if input == f.ninfer_all_dir {
                 Config {
                     ninfer_all_dir: path,
+                    ..config
+                }
+            } else if input == f.relic_dir {
+                Config {
+                    relic_dir: path,
                     ..config
                 }
             } else {
