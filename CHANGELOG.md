@@ -4,6 +4,8 @@ What has changed in Model Launcher. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
 ### Added
 
 - **strata-relic** for Qwen4 35B GSQ-RCO with DFlash 2. The app installs it with the server it needs, and prepares the model at the first start
@@ -96,7 +98,8 @@ Not published.
 - Start again after a crash, a speed test, and a second port with a key for other devices
 - Export and import of presets, and an installer that GitHub builds
 
-[Unreleased]: https://github.com/F3NN3X/model-launcher/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/F3NN3X/model-launcher/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/F3NN3X/model-launcher/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/F3NN3X/model-launcher/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/F3NN3X/model-launcher/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/F3NN3X/model-launcher/compare/v0.3.0...v0.3.1
