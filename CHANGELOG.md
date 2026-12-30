@@ -4,6 +4,8 @@ What has changed in Model Launcher. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
 ### Added
 
 - **Strata**, with its own list of models under *Get models*: 15 families from Qwen, Meta, Mistral, DeepSeek, Tencent and others, in over 100 versions, also ones that are larger than the video memory. It loads a model with its engine, image reader and drafter, and picks the settings for your card
@@ -102,7 +104,8 @@ Not published.
 - Start again after a crash, a speed test, and a second port with a key for other devices
 - Export and import of presets, and an installer that GitHub builds
 
-[Unreleased]: https://github.com/F3NN3X/model-launcher/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/F3NN3X/model-launcher/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/F3NN3X/model-launcher/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/F3NN3X/model-launcher/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/F3NN3X/model-launcher/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/F3NN3X/model-launcher/compare/v0.3.1...v0.4.0
