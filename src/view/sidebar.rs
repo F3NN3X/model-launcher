@@ -33,6 +33,8 @@ impl Launcher {
                     preset.place()
                 } else if self.embeds(preset) {
                     "Code search".into()
+                } else if preset.engine == Engine::Strata {
+                    preset.summary()
                 } else {
                     format!(
                         "{} · {}",

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{engine::Engine, family, transfer::UNFINISHED};
+use crate::{engine::Engine, family, strata, transfer::UNFINISHED};
 
 /// A model this app knows more about than its file name says.
 struct Known {
@@ -152,6 +152,7 @@ fn stem(file: &str) -> &str {
 pub fn name(file: &str) -> &str {
     let own = || match part(file) {
         Some(_) => &file[..file.rfind(FIRST).unwrap_or(file.len())],
+        None if strata::is_model(file) => &stem(file)["strata-".len()..],
         None => stem(file),
     };
     known(file).map_or_else(own, |k| k.name)
@@ -172,8 +173,10 @@ pub fn can_see(file: &str) -> bool {
 
 /// Whether the file, given with or without its folder, is one `engine` uses.
 pub fn is_for(engine: Engine, path: &str) -> bool {
-    if engine == Engine::Relic {
-        return is_for_relic(path);
+    match engine {
+        Engine::Relic => return is_for_relic(path),
+        Engine::Strata => return strata::is_model(file_name(path)),
+        _ => {}
     }
     Path::new(path)
         .extension()
@@ -181,10 +184,14 @@ pub fn is_for(engine: Engine, path: &str) -> bool {
         && (engine != Engine::LlamaCpp || !is_helper(path))
 }
 
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 /// strata-relic runs one model, in many versions, and takes its n-gram table and
 /// draft model from files with extensions of their own.
 fn is_for_relic(path: &str) -> bool {
-    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let file = file_name(path);
     let lower = file.to_lowercase();
     let is_its = plain_name(&lower).contains("qwen4-35b-a3b");
     match lower.rsplit_once('.') {
@@ -442,7 +449,10 @@ pub fn scan(engine: Engine, dir: &Path) -> Vec<Pack> {
                 engine,
                 dir: dir.into(),
                 file,
-                bytes: size_of(&path),
+                bytes: match engine {
+                    Engine::Strata => strata::size_of(&path),
+                    _ => size_of(&path),
+                },
                 is_adapter: engine == Engine::LlamaCpp
                     && family::traits(&path).is_some_and(|traits| traits.is_adapter()),
             })

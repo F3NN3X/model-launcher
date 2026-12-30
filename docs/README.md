@@ -9,7 +9,7 @@ Guides for each part of the app, and pages for those who want to change it
 - [Getting started](getting-started.md): Install, the first model, starting and stopping, the tray
 - [Presets](presets.md): Every setting of a preset, and the tests for speed and coding
 - [Models](models.md): Finding, downloading, moving and updating models
-- [Engines and servers](engines.md): Basalt, ninfer, NInfer-all, llama.cpp, strata-relic, and servers you already have
+- [Engines and servers](engines.md): Basalt, ninfer, NInfer-all, llama.cpp, strata-relic, Strata, and servers you already have
 - [Serving](serving.md): Several models at once, starting on request, code search and other devices
 - [Apps](apps.md): OpenCode, pi, Zed, VS Code, Continue, Cline, Claude Code and Aider
 - [Settings and files](settings.md): The settings, activity, `config.toml`, and what is stored where

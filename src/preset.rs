@@ -42,7 +42,7 @@ impl Choice for ContextSize {
                 Self(524_288),
                 Self(NATIVE_CONTEXT),
             ],
-            Engine::Relic => &[
+            Engine::Relic | Engine::Strata => &[
                 Self(32_768),
                 Self(65_536),
                 Self(131_072),
@@ -136,7 +136,7 @@ pub enum Kv {
     F16,
     Q8,
     Q4,
-    /// Left to Basalt, for models this app knows nothing about.
+    /// Left to Basalt, for models this app knows nothing about, and to Strata.
     Auto,
 }
 
@@ -159,6 +159,7 @@ impl Choice for Kv {
             Engine::Basalt => &[Self::Nvfp4, Self::Int8, Self::Fp16, Self::K8v4],
             Engine::LlamaCpp => &[Self::Q8, Self::F16, Self::Q4],
             Engine::Relic => &[Self::Q4, Self::K8v4, Self::Int8, Self::Fp16],
+            Engine::Strata => &[Self::Auto],
             _ => &[Self::K8v4, Self::Nvfp4, Self::Fp8, Self::Int8, Self::Bf16],
         }
     }
@@ -204,6 +205,7 @@ impl Choice for Kv {
             (Self::Q8, _) => "Half the memory for a tiny quality cost",
             (Self::Q4, Engine::Relic) => "Smallest, and what the engine was measured with",
             (Self::Q4, _) => "Smallest; long conversations can get worse",
+            (Self::Auto, Engine::Strata) => "Strata picks it by the model and the card",
             (Self::Auto, _) => "Basalt picks it",
             (Self::Bf16, _) => "Uncompressed; above 150,000 tokens nvfp4 is used instead",
         }
@@ -235,6 +237,7 @@ impl Choice for Vision {
 
     fn about(self, engine: Engine) -> &'static str {
         match (self, engine) {
+            (Self::Dynamic, Engine::Strata) => "Takes 1 to 2 GB of memory all the time",
             (Self::Dynamic, Engine::Basalt) => "Uses video memory only while it reads an image",
             (_, Engine::Other) => "What apps are told; the server has its own setting",
             (Self::Dynamic, _) => "Takes about 1 GB of video memory all the time",
@@ -252,7 +255,7 @@ pub enum Drafter {
     Off,
     /// A model in a file of its own, for llama.cpp.
     File,
-    /// The one that Basalt uses for the model.
+    /// The one that Basalt or Strata uses for the model.
     Own,
 }
 
@@ -262,6 +265,7 @@ impl Choice for Drafter {
             Engine::Basalt => &[Self::Dflash2, Self::Mtp, Self::Off],
             Engine::LlamaCpp => &[Self::File, Self::Off, Self::Mtp],
             Engine::Relic => &[Self::Dflash2, Self::Off],
+            Engine::Strata => &[Self::Own, Self::Off],
             _ => &[Self::Mtp, Self::Dflash2],
         }
     }
@@ -285,6 +289,7 @@ impl Choice for Drafter {
 
     fn about(self, engine: Engine) -> &'static str {
         match (self, engine) {
+            (Self::Own, Engine::Strata) => "Faster; the drafter that Strata has for this model",
             (Self::Own, _) => "Faster; the drafter that Basalt has for this model",
             (Self::Dflash2, Engine::Basalt) => "Fastest, most of all on code, JSON and tool calls",
             (Self::Dflash2, Engine::Relic) => {
@@ -470,6 +475,14 @@ impl Preset {
                     ..fresh
                 };
             }
+            Engine::Strata => {
+                return Self {
+                    context: ContextSize(131_072),
+                    kv: Kv::Auto,
+                    drafter: Drafter::Own,
+                    ..fresh
+                };
+            }
             Engine::Other => {
                 return Self {
                     context: ContextSize(32_768),
@@ -512,6 +525,15 @@ impl Preset {
         };
         if self.engine == Engine::Other {
             return [self.context.label(), vision, &self.place()].join(" · ");
+        }
+        if self.engine == Engine::Strata {
+            // It decides the rest.
+            let off = (self.drafter == Drafter::Off).then_some("no drafting");
+            let parts: Vec<_> = [Some(self.context.label()), off, Some(vision)]
+                .into_iter()
+                .flatten()
+                .collect();
+            return parts.join(" · ");
         }
         let mut parts = vec![self.context.label(), self.effective_kv().label()];
         // NInfer-all picks its own drafting.
@@ -562,6 +584,24 @@ impl Preset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strata_decides_what_a_preset_does_not_say() {
+        let file = "strata-glimmer-q8_0.json";
+        let preset = Preset::default().with_model(Engine::Strata, file.into());
+        assert_eq!(preset.summary(), "131,072 · images");
+        assert!(preset.has_vision());
+        assert_eq!(
+            ContextSize::options(Engine::Strata).last(),
+            Some(&ContextSize(524_288))
+        );
+        let plain = Preset {
+            drafter: Drafter::Off,
+            vision: Vision::Off,
+            ..preset
+        };
+        assert_eq!(plain.summary(), "131,072 · no drafting · text only");
+    }
 
     #[test]
     fn another_engine_brings_its_own_defaults() {

@@ -36,6 +36,7 @@ mod request;
 mod secrets;
 mod server;
 mod startup;
+mod strata;
 mod system;
 mod transfer;
 mod tray;

@@ -32,6 +32,7 @@ pub struct Config {
     pub ninfer_all_dir: PathBuf,
     pub llama_dir: PathBuf,
     pub relic_dir: PathBuf,
+    pub strata_dir: PathBuf,
     /// The versions in use of the engines that the app installed. For the others
     /// the user's own copies above are used.
     pub managed: Vec<Managed>,
@@ -122,6 +123,7 @@ impl Default for Config {
             ninfer_all_dir: r"C:\ninfer-all".into(),
             llama_dir: r"C:\llama.cpp".into(),
             relic_dir: r"C:\strata-relic".into(),
+            strata_dir: r"C:\strata".into(),
             managed: Vec::new(),
             models_folder: None,
             // not the engines' own 8080, which many other servers use too.
@@ -179,6 +181,7 @@ impl Config {
             Engine::NinferAll => &self.ninfer_all_dir,
             Engine::LlamaCpp => &self.llama_dir,
             Engine::Relic => &self.relic_dir,
+            Engine::Strata => &self.strata_dir,
             Engine::Other => Path::new(""),
         }
     }
@@ -211,9 +214,12 @@ impl Config {
 
     /// What the preset's model says about itself; ninfer's do not.
     pub fn traits(&self, preset: &Preset) -> Option<Traits> {
-        // strata-relic runs one kind, so there is nothing to find out.
-        let is_silent =
-            preset.engine.is_ninfer() || matches!(preset.engine, Engine::Relic | Engine::Other);
+        // strata-relic runs one kind, and Strata knows by itself.
+        let is_silent = preset.engine.is_ninfer()
+            || matches!(
+                preset.engine,
+                Engine::Relic | Engine::Strata | Engine::Other
+            );
         if is_silent || preset.model.is_empty() {
             return None;
         }

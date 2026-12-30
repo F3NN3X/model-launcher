@@ -130,6 +130,7 @@ Each release run also makes the manifests for winget, as the artifact `winget` o
 | `src/watch.rs` | What the last requests were like |
 | `src/live.rs` | The question and answer for the live window |
 | `src/relic.py` | Prepares the model for strata-relic and runs its server |
+| `src/strata.rs`, `src/strata_run.py` | Strata's list of models, loading and deleting one, and its server |
 | `src/remote.rs` | Servers that this app does not run |
 | `src/relay.rs` | Passes requests on, for both of these |
 | `src/usage.rs` | Counts requests and tokens per day and preset |

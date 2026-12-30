@@ -21,6 +21,7 @@ The *Models* page lists the model files on this computer with their size and pre
 - For llama.cpp there are far too many models to list. You see the first 1,000 chat models in the chosen order, and the search asks Hugging Face for others.
 - Which of the two ninfers a `.ninfer` model is for is read from its name and tags, so a few may be listed under the wrong one.
 - For strata-relic the list is fixed, as it runs one model: the original, an abliterated version, and the pages with the n-gram table and the DFlash 2 file.
+- Strata has a [list of its own](engines.md#strata), which is shown once it is installed.
 
 ### What the colours mean
 
@@ -54,7 +55,8 @@ D:\models
 ├── ninfer        .ninfer files
 ├── ninfer-all    .ninfer files
 ├── llama.cpp     .gguf files
-└── strata-relic  .gguf, .gguf_file and .pack files
+├── strata-relic  .gguf, .gguf_file and .pack files
+└── strata        kept by Strata; strata-<model>.json stands for a model
 ```
 
 *Move them here* moves the models there are. Until then they are used from where they were.
@@ -62,6 +64,7 @@ D:\models
 ## Moving and deleting
 
 - **Move…** takes a model to any folder, also on another drive. Its presets keep working. The original is deleted once the copy is complete.
+- Models of Strata cannot be moved.
 - **Delete** removes the file for good, not to the Recycle Bin, and the presets that run it. It lists those first, and you can cancel.
 - **Clean up…** deletes presets whose model is gone.
 - A file that a running server uses can be neither moved nor deleted.

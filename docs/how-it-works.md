@@ -30,6 +30,7 @@ Model Launcher is one Windows program in Rust. The window is [gpui](https://gith
 - A server that was ready and then ended by itself is started again, but not if that happens again within ten minutes.
 - For a server elsewhere, the app only asks every five seconds whether it is still there. Three misses in a row count as gone.
 - strata-relic's engine only reads and writes token ids. `src/relic.py`, which is part of the program, prepares the model at the first start and then runs the server of Strata in front of the engine.
+- Strata itself leaves its server in the background and keeps it there. `src/strata_run.py` uses the same code as `strata launch` up to the start, and then runs the server in its own process, so it ends with the app. `src/strata.rs` asks it for the list of models and lets it load one.
 
 Presets that share a name take turns in one place, the main server. Each preset with a model id of its own has a server beside it (`src/view/servers.rs`).
 

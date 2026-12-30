@@ -233,6 +233,11 @@ impl Launcher {
                 Some("The unpacked release, with Strata's server in its folder “control”".into()),
                 folder("browse-relic", "strata-relic folder", &f.relic_dir),
             )),
+            Some(ui::row(
+                "Strata",
+                Some("The unpacked strata-control, with “strata.py” in it".into()),
+                folder("browse-strata", "Strata folder", &f.strata_dir),
+            )),
         ];
         ui::card(rows.into_iter().flatten())
     }
@@ -265,6 +270,11 @@ impl Launcher {
             } else if input == f.ninfer_all_dir {
                 Config {
                     ninfer_all_dir: path,
+                    ..config
+                }
+            } else if input == f.strata_dir {
+                Config {
+                    strata_dir: path,
                     ..config
                 }
             } else if input == f.relic_dir {

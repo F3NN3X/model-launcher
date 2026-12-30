@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::{
     engine::Engine,
-    files, hub,
+    files, hub, strata,
     transfer::{self, Control, End, UNFINISHED, Wanted},
 };
 
@@ -80,6 +80,8 @@ fn site() -> String {
     other.unwrap_or_else(|| "https://api.github.com".into())
 }
 
+const STRATA: &str = "Niko1221/Strata";
+
 fn repository(engine: Engine) -> &'static str {
     match engine {
         Engine::Basalt => "jesdga95/basalt",
@@ -87,6 +89,7 @@ fn repository(engine: Engine) -> &'static str {
         Engine::NinferAll => "iamwavecut/ninfer-all",
         Engine::LlamaCpp => "ggml-org/llama.cpp",
         Engine::Relic => "KyokoTanaami/strata-relic",
+        Engine::Strata => STRATA,
         // Not one that can be asked for.
         Engine::Other => "",
     }
@@ -168,6 +171,8 @@ fn pick(engine: Engine, assets: &[Asset], compute: Option<(i32, i32)>) -> Result
                 && asset.name.ends_with("-x64.zip")
         }
         Engine::Relic => asset.name.contains("-windows-x64-") && asset.name.ends_with(".zip"),
+        // It loads the engine for the card itself.
+        Engine::Strata => is_strata(asset),
         Engine::Other => false,
     };
     let asset = assets
@@ -182,6 +187,11 @@ fn pick(engine: Engine, assets: &[Asset], compute: Option<(i32, i32)>) -> Result
         engine.name()
     );
     Ok(asset.clone())
+}
+
+/// Whether it is Strata without its app: its server, and a Python for it.
+fn is_strata(asset: &Asset) -> bool {
+    asset.name.starts_with("strata-control-") && asset.name.ends_with("-windows-x86_64.zip")
 }
 
 /// Whether the name, such as "…-sm75-80-86-89-120a-<commit>.7z.001", lists the
@@ -231,6 +241,7 @@ pub fn exe(engine: Engine, dir: &Path) -> PathBuf {
         Engine::Ninfer | Engine::NinferAll => dir.join("ninfer-serve.exe"),
         Engine::LlamaCpp => dir.join("llama-server.exe"),
         Engine::Relic => dir.join("strata.exe"),
+        Engine::Strata => strata::python(dir),
         Engine::Other => PathBuf::new(),
     }
 }
@@ -347,10 +358,10 @@ pub fn relic_python(dir: &Path) -> PathBuf {
 fn add_server(dir: &Path, control: &Control, pause: std::time::Duration) -> Result<()> {
     let about = fs::read_to_string(dir.join("README_WINDOWS.txt")).context("read its README")?;
     let tag = strata_version(&about).context("strata-relic does not say what it was made from")?;
-    let asset = ask_for("Niko1221/Strata", &format!("tags/{tag}"))?
+    let asset = ask_for(STRATA, &format!("tags/{tag}"))?
         .assets
         .into_iter()
-        .find(|a| a.name.starts_with("strata-control-") && a.name.ends_with("-windows-x86_64.zip"))
+        .find(is_strata)
         .with_context(|| format!("Strata {tag} has no server for this PC"))?
         .wanted()?;
     let root = root(Engine::Relic);
@@ -474,6 +485,11 @@ pub fn version_of(engine: Engine, dir: &Path) -> Option<String> {
             let text = fs::read_to_string(dir.join("README_WINDOWS.txt")).ok()?;
             let rest = text.strip_prefix("strata-relic ")?;
             rest.split_whitespace().next()?.into()
+        }
+        // Its releases have another number than what is in them.
+        Engine::Strata => {
+            let text = fs::read_to_string(dir.join("VERSION")).ok()?;
+            format!("engine {}", text.trim())
         }
         Engine::Other => return None,
     };

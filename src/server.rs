@@ -512,7 +512,7 @@ fn ask_health(agent: &ureq::Agent, url: &str, engine: Engine) -> Option<Health> 
         answer.body_mut().read_to_string().ok()
     };
     let health: Health = serde_json::from_str(&get("/health")?).ok()?;
-    if !matches!(engine, Engine::Basalt | Engine::Relic) || !health.loaded {
+    if !matches!(engine, Engine::Basalt | Engine::Relic | Engine::Strata) || !health.loaded {
         return Some(health);
     }
     let metrics = get("/metrics").unwrap_or_default();
@@ -520,7 +520,7 @@ fn ask_health(agent: &ureq::Agent, url: &str, engine: Engine) -> Option<Health> 
         speed: basalt_speed(&metrics),
         has_speed: true,
         requests: match engine {
-            Engine::Relic => strata_requests(&metrics),
+            Engine::Relic | Engine::Strata => strata_requests(&metrics),
             _ => Vec::new(),
         },
         ..health

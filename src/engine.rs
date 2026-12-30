@@ -15,18 +15,21 @@ pub enum Engine {
     LlamaCpp,
     /// strata-relic, for Qwen4 35B as a `.gguf` model.
     Relic,
+    /// Strata, for the models that it offers itself; see `strata`.
+    Strata,
     /// A server that this app does not run; see `remote`.
     Other,
 }
 
 impl Engine {
     /// Those that the app can install and start.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Basalt,
         Self::Ninfer,
         Self::NinferAll,
         Self::LlamaCpp,
         Self::Relic,
+        Self::Strata,
     ];
 
     pub fn name(self) -> &'static str {
@@ -36,6 +39,7 @@ impl Engine {
             Self::NinferAll => "NInfer-all",
             Self::LlamaCpp => "llama.cpp",
             Self::Relic => "strata-relic",
+            Self::Strata => "Strata",
             Self::Other => "Other server",
         }
     }
@@ -50,6 +54,8 @@ impl Engine {
             Self::Basalt => "basalt",
             Self::Ninfer | Self::NinferAll => "ninfer",
             Self::LlamaCpp | Self::Relic => "gguf",
+            // The settings of a model, which name its files.
+            Self::Strata => "json",
             Self::Other => "",
         }
     }
@@ -62,6 +68,7 @@ impl Engine {
             Self::NinferAll => "ninfer-all",
             Self::LlamaCpp => "llama.cpp",
             Self::Relic => "strata-relic",
+            Self::Strata => "strata",
             Self::Other => "other",
         }
     }

@@ -4,6 +4,10 @@ What has changed in Model Launcher. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+### Added
+
+- **Strata**, with its own list of models under *Get models*: 15 families from Qwen, Meta, Mistral, DeepSeek, Tencent and others, in over 100 versions, also ones that are larger than the video memory. It loads a model with its engine, image reader and drafter, and picks the settings for your card
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

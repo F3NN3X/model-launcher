@@ -46,6 +46,7 @@ pub(super) struct Fields {
     pub ninfer_all_dir: Entity<InputState>,
     pub llama_dir: Entity<InputState>,
     pub relic_dir: Entity<InputState>,
+    pub strata_dir: Entity<InputState>,
     /// Used with its button or Enter, as every app has to follow.
     pub model_id: Entity<InputState>,
     pub port: Entity<InputState>,
@@ -162,6 +163,10 @@ impl Fields {
             }),
             relic_dir: form.text(|c, s| Config {
                 relic_dir: s.trim().into(),
+                ..c
+            }),
+            strata_dir: form.text(|c, s| Config {
+                strata_dir: s.trim().into(),
                 ..c
             }),
             model_id: form.model_id(),
@@ -461,6 +466,7 @@ impl Launcher {
             (&f.ninfer_all_dir, &c.ninfer_all_dir),
             (&f.llama_dir, &c.llama_dir),
             (&f.relic_dir, &c.relic_dir),
+            (&f.strata_dir, &c.strata_dir),
         ] {
             set_text(field, &dir.to_string_lossy(), force, window, cx);
         }

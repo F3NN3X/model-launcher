@@ -17,7 +17,7 @@ use crate::{
     preset::{Choice as _, Drafter, Kv, NgramTable, Preset},
     remote::{self, Remote},
     secrets::{self, Secret},
-    system,
+    strata, system,
 };
 
 pub const HOST: &str = "127.0.0.1";
@@ -63,6 +63,7 @@ impl Launch {
             }
             Engine::LlamaCpp => llama_args(config, preset),
             Engine::Relic => relic_args(config, preset),
+            Engine::Strata => strata_args(config, preset),
             Engine::Other => Vec::new(),
         };
         // Last, where they win over the same option given before.
@@ -154,6 +155,7 @@ impl Launch {
     pub fn prepare(&self) -> anyhow::Result<()> {
         match self.engine {
             Engine::Relic => files::write_atomic(&relic_script(), RELIC),
+            Engine::Strata => strata::prepare(),
             _ => Ok(()),
         }
     }
@@ -379,6 +381,23 @@ fn relic_args(config: &Config, preset: &Preset) -> Vec<String> {
         .0
 }
 
+/// What is left out is Strata's to decide, by the model and the card.
+fn strata_args(config: &Config, preset: &Preset) -> Vec<String> {
+    let model = config.model_path(preset.engine, &preset.model);
+    let vision = if preset.has_vision() { "on" } else { "off" };
+    let args = Args(strata::args("serve"))
+        .pair("--file", model.to_string_lossy())
+        .pair("--model-id", config.id_of(preset))
+        .pair("--host", HOST)
+        .pair("--port", config.port)
+        .pair("--context", preset.context.0)
+        .pair("--vision", vision);
+    match preset.drafter {
+        Drafter::Off => args.pair("--drafting", "off").0,
+        _ => args.0,
+    }
+}
+
 /// For a model that makes text searchable. Many of these read a text in one go,
 /// so as much of it as fits in the context has to be one batch.
 fn embedding_args(config: &Config, preset: &Preset) -> Vec<String> {
@@ -515,6 +534,7 @@ fn read_head(path: &Path) -> [u8; HEAD] {
 pub fn loads(engine: Engine, head: &[u8; HEAD]) -> bool {
     match engine {
         Engine::LlamaCpp | Engine::Relic => head.starts_with(gguf::MAGIC),
+        Engine::Strata => head.starts_with(b"{"),
         _ => loads_version(engine, version(head)),
     }
 }
@@ -526,7 +546,7 @@ pub fn version(head: &[u8; HEAD]) -> Option<u16> {
 
 pub fn loads_version(engine: Engine, version: Option<u16>) -> bool {
     match engine {
-        Engine::Basalt | Engine::LlamaCpp | Engine::Relic | Engine::Other => true,
+        Engine::Basalt | Engine::LlamaCpp | Engine::Relic | Engine::Strata | Engine::Other => true,
         Engine::Ninfer => version == Some(3),
         Engine::NinferAll => matches!(version, Some(3 | 4)),
     }
@@ -667,6 +687,34 @@ mod tests {
             ..int8
         };
         assert!(args(million).contains("--kv nvfp4"));
+    }
+
+    #[test]
+    fn strata_is_told_the_model_and_what_the_user_chose() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            models_folder: Some(dir.path().into()),
+            ..Config::default()
+        };
+        let preset = Preset {
+            extra_options: "--parallel 2".into(),
+            ..Preset::default().with_model(Engine::Strata, "strata-m.json".into())
+        };
+        let launch = Launch::new(&config, &preset);
+        assert_eq!(launch.exe, launch.dir.join("python").join("python.exe"));
+        let line = launch.args.join(" ");
+        assert!(line.contains(" serve --home "), "{line}");
+        assert!(line.contains("strata-m.json --model-id local-model --host 127.0.0.1"));
+        assert!(
+            line.ends_with("--context 131072 --vision on --parallel 2"),
+            "{line}"
+        );
+        let plain = Preset {
+            drafter: Drafter::Off,
+            ..preset
+        };
+        let line = Launch::new(&config, &plain).args.join(" ");
+        assert!(line.contains("--drafting off --parallel 2"), "{line}");
     }
 
     #[test]

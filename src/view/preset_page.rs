@@ -120,7 +120,8 @@ impl Launcher {
         };
         let is_basalt = p.engine == Engine::Basalt;
         let basalt_only = |row: AnyElement| is_basalt.then_some(row);
-        let has_kv_choice = !is_basalt || traits.kvs().len() > 1;
+        let is_strata = p.engine == Engine::Strata;
+        let has_kv_choice = !is_strata && (!is_basalt || traits.kvs().len() > 1);
         let context = choice_row("Context", &f.context, p.context, p.engine);
         let memory = [
             Some(if has_kv_choice {
@@ -132,7 +133,10 @@ impl Launcher {
                         .child(Select::new(&f.kv).accessibility_label("KV cache")),
                 )
             } else {
-                fixed_row("KV cache", "Basalt picks it for this model")
+                fixed_row(
+                    "KV cache",
+                    format!("{} picks it for this model", p.engine.name()),
+                )
             }),
             basalt_only(choice_row(
                 "N-gram table",
@@ -162,6 +166,7 @@ impl Launcher {
         let is_llama = p.engine == Engine::LlamaCpp;
         let is_relic = p.engine == Engine::Relic;
         let sees = is_remote
+            || is_strata
             || !is_relic && packs::can_see(&p.model) && (p.engine.is_ninfer() || traits.can_see());
         let drafting = if is_llama && traits.drafters().len() == 1 {
             fixed_row("Drafting", "This model has no layers or draft model for it")
@@ -189,6 +194,11 @@ impl Launcher {
                 fixed_row("Requests at once", "This model answers one at a time")
             } else if is_relic {
                 fixed_row("Requests at once", "strata-relic answers one at a time")
+            } else if is_strata {
+                fixed_row(
+                    "Requests at once",
+                    "Strata decides by the model and the card. Another number goes under Extra options, such as --parallel 2",
+                )
             } else {
                 ui::row(
                     "Requests at once",

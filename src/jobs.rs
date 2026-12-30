@@ -1,7 +1,6 @@
 //! The downloads and moves under way, each on a thread of its own.
 
 use std::{
-    mem,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
     thread,
@@ -14,7 +13,9 @@ use gpui_kit::{Context, EventEmitter, Task};
 use crate::{
     config::Config,
     engine::Engine,
-    engines, hub, launch, packs, system,
+    engines, hub, launch, packs,
+    strata::{self, Model},
+    system,
     transfer::{self, Control, End, Permanent, Wanted},
 };
 
@@ -27,6 +28,11 @@ pub const SPARE_BYTES: u64 = 1 << 30;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Work {
     Download(Wanted),
+    /// A model that the Strata in a folder loads itself.
+    Fetch {
+        model: Box<Model>,
+        strata: PathBuf,
+    },
     /// The file to move.
     Move(PathBuf),
     /// A version of an engine to install.
@@ -75,6 +81,16 @@ impl Job {
 
     pub fn is_setting_up(&self) -> bool {
         self.control.setting_up.load(Relaxed)
+    }
+
+    /// What Strata says it is doing.
+    pub fn note(&self) -> String {
+        self.control.note()
+    }
+
+    /// Whether it loads a model, of which only some go at the same time.
+    pub fn is_download(&self) -> bool {
+        matches!(self.work, Work::Download(_) | Work::Fetch { .. })
     }
 
     pub fn is_active(&self) -> bool {
@@ -148,9 +164,17 @@ impl Jobs {
             .find(|job| matches!(&job.work, Work::Download(w) if w.sha256 == wanted.sha256))
     }
 
+    /// The one that loads Strata's model with its settings in `file`.
+    pub fn fetch_of(&self, file: &str) -> Option<&Job> {
+        self.jobs
+            .iter()
+            .find(|job| matches!(&job.work, Work::Fetch { model, .. } if model.file == file))
+    }
+
     fn add(&mut self, engine: Engine, dir: PathBuf, work: Work) -> usize {
         let (file, bytes) = match &work {
             Work::Download(wanted) => (wanted.file.clone(), wanted.size()),
+            Work::Fetch { model, .. } => (model.file.clone(), model.bytes()),
             Work::Install {
                 version,
                 archive,
@@ -198,15 +222,18 @@ impl Jobs {
     }
 
     fn has_turn(&self, ix: usize) -> bool {
-        let work = &self.jobs[ix].work;
-        let most = match work {
-            Work::Download(_) => self.at_once,
-            Work::Move(_) => 1,
-            Work::Install { .. } => return true,
+        let wanted = &self.jobs[ix];
+        let active = |same: fn(&Job) -> bool| {
+            let jobs = self.jobs.iter();
+            jobs.filter(|job| job.is_active() && same(job)).count()
         };
-        let same =
-            |job: &&Job| job.is_active() && mem::discriminant(&job.work) == mem::discriminant(work);
-        self.jobs.iter().filter(same).count() < most
+        match wanted.work {
+            // Strata's share files, such as its engine, so one at a time.
+            Work::Fetch { .. } if active(|job| matches!(job.work, Work::Fetch { .. })) > 0 => false,
+            Work::Fetch { .. } | Work::Download(_) => active(Job::is_download) < self.at_once,
+            Work::Move(_) => active(|job| matches!(job.work, Work::Move(_))) < 1,
+            Work::Install { .. } => true,
+        }
     }
 
     fn run_waiting(&mut self, cx: &mut Context<Self>) {
@@ -226,8 +253,7 @@ impl Jobs {
 
     /// Whether another one that waits comes before it.
     pub fn is_behind(&self, id: usize) -> bool {
-        let waiting =
-            |job: &&Job| job.state == State::Waiting && matches!(job.work, Work::Download(_));
+        let waiting = |job: &&Job| job.state == State::Waiting && job.is_download();
         self.jobs
             .iter()
             .find(waiting)
@@ -276,6 +302,7 @@ impl Jobs {
         let job = &self.jobs[ix];
         match &job.work {
             Work::Download(wanted) => transfer::discard(wanted, &job.dir)?,
+            Work::Fetch { model, .. } => strata::discard(model, &job.dir)?,
             Work::Install { archive, more, .. } => {
                 for wanted in std::iter::once(archive).chain(more) {
                     transfer::discard(wanted, &job.dir)?;
@@ -351,7 +378,7 @@ impl Jobs {
                     dir: job.dir,
                 });
             }
-            (Ok(End::Stopped), Work::Download(_) | Work::Install { .. }) => {
+            (Ok(End::Stopped), Work::Download(_) | Work::Fetch { .. } | Work::Install { .. }) => {
                 job.state = State::Paused
             }
             (Ok(End::Stopped), Work::Move(_)) => {
@@ -414,6 +441,10 @@ fn carry_out(
                 check_format(engine, wanted)?;
             }
             transfer::download(wanted, dir, control, hub::open, PAUSE)
+        }
+        Work::Fetch { model, strata } => {
+            has_room(bytes)?;
+            strata::fetch(strata, model, dir, control)
         }
         Work::Move(from) => {
             std::fs::create_dir_all(dir)?;

@@ -136,6 +136,8 @@ pub struct Control {
     /// Unpacking and setting up, which cannot be stopped.
     pub setting_up: AtomicBool,
     pub stop: AtomicBool,
+    /// What another program that does the work says it is doing.
+    note: Mutex<String>,
 }
 
 impl Control {
@@ -144,6 +146,15 @@ impl Control {
         self.checking.store(false, Relaxed);
         self.before.fetch_add(bytes, Relaxed);
         self.done.store(0, Relaxed);
+    }
+
+    pub fn say(&self, note: String) {
+        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = note;
+    }
+
+    pub fn note(&self) -> String {
+        let note = self.note.lock();
+        note.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn begin_setup(&self) {

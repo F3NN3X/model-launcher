@@ -186,6 +186,9 @@ impl Launcher {
     /// Ask for what the page is set to, unless its results are here already.
     pub(super) fn search_hub(&mut self, cx: &mut Context<Self>) {
         let (engine, sort) = (self.hub.engine, self.hub.sort);
+        if engine == Engine::Strata {
+            return self.list_strata(cx);
+        }
         // The others are all here, and the page looks through them itself.
         let text = match engine {
             Engine::LlamaCpp => self.hub.text.read(cx).value().trim().to_string(),
@@ -317,7 +320,11 @@ impl Launcher {
         let header = ui::page_header(
             "Get models",
             format!(
-                "From Hugging Face, into {}",
+                "{}, into {}",
+                match engine {
+                    Engine::Strata => "From Strata's own list",
+                    _ => "From Hugging Face",
+                },
                 self.config.models_dir(engine).display()
             ),
             Button::new("back-to-models")
@@ -362,7 +369,7 @@ impl Launcher {
                             .child(Input::new(&self.hub.text).aria_label("Search by name")),
                     ),
             )
-            .child(
+            .children((engine != Engine::Strata).then(|| {
                 h_flex()
                     .flex_wrap()
                     .gap(px(8.))
@@ -382,9 +389,13 @@ impl Launcher {
                             })
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_part("filters", cx)))
-                    })),
-            );
+                    }))
+            }));
         let results = match &self.hub.repos {
+            _ if engine == Engine::Strata => {
+                let text = self.hub.text.read(cx).value();
+                self.strata_list(&text, cx)
+            }
             Answer::Waiting => ui::note("Asking Hugging Face…").into_any_element(),
             Answer::Failed(why) => h_flex()
                 .gap(px(8.))

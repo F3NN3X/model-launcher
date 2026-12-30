@@ -111,6 +111,7 @@ fn key(engine: Engine, id: &str) -> String {
     match engine {
         // The same files as llama.cpp, but not all of them.
         Engine::Relic => format!("relic:{id}"),
+        Engine::Strata => format!("strata:{id}"),
         _ => format!("{}:{id}", engine.extension()),
     }
 }

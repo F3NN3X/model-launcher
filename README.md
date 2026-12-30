@@ -34,6 +34,7 @@ Pick a preset, press *Start server*, and any app that speaks the OpenAI or Anthr
 - [NInfer-all](https://github.com/iamwavecut/ninfer-all), a fork that also runs Qwen4
 - [llama.cpp](https://github.com/ggml-org/llama.cpp), for `.gguf` models, on any card or without one
 - [strata-relic](https://github.com/KyokoTanaami/strata-relic), for Qwen4 35B GSQ-RCO
+- [Strata](https://github.com/Niko1221/Strata), for its own list of models, also ones that are larger than the video memory
 
 A model on a server you already have, such as [Ollama](https://ollama.com), [LM Studio](https://lmstudio.ai) or one on another computer, can be a preset too.
 

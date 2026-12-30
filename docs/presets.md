@@ -20,9 +20,9 @@ Changes are saved as you make them and used at the next start. Only the settings
 | --- | --- | --- |
 | Context | all | The most tokens a conversation can hold |
 | Vision | all | Whether the model reads images; strata-relic has none that does. On a server that you already have, it only says what apps are told |
-| KV cache | all | How exactly the conversation is kept in video memory |
-| Drafting | Basalt, ninfer, llama.cpp, strata-relic | Guesses tokens ahead to write faster. NInfer-all decides by itself |
-| Requests at once | all | How many answers are written side by side, 1 to 64. More wait for their turn. strata-relic writes one at a time |
+| KV cache | all but Strata | How exactly the conversation is kept in video memory |
+| Drafting | Basalt, ninfer, llama.cpp, strata-relic, Strata | Guesses tokens ahead to write faster. NInfer-all decides by itself |
+| Requests at once | all | How many answers are written side by side, 1 to 64. More wait for their turn. strata-relic writes one at a time, and Strata decides by itself |
 | N-gram table | Basalt | For Qwen4: read from the SSD, or kept in RAM |
 | RAM limit | Basalt | The most RAM for what does not fit on the card; 0 leaves it to Basalt |
 | Unload when idle | Basalt | Frees the video memory after some time without requests |
@@ -52,6 +52,7 @@ Which of Basalt's are offered depends on the model. A context of 1,048,576 alway
 - **ninfer**: MTP works with every model. DFlash 2 is faster when much of the prompt is cached.
 - **llama.cpp**: MTP, for models with layers for it, or a [draft model](models.md#draft-models-and-image-readers) in a file of its own
 - **strata-relic**: DFlash 2, from the [file](models.md#files-of-strata-relic) that goes with the model
+- **Strata**: the one that it has for the model
 
 ### Sampling and chat template
 

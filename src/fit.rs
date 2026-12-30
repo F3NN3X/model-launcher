@@ -149,8 +149,8 @@ const DESKTOP: u64 = 2 * GIB;
 fn memory_of(preset: &Preset, bytes: u64) -> Option<u64> {
     let engine = preset.engine;
     let name = preset.model.to_lowercase().replace('_', "-");
-    // llama.cpp keeps in RAM what does not fit.
-    if matches!(engine, Engine::LlamaCpp | Engine::Relic)
+    // llama.cpp keeps in RAM what does not fit, and so do both of Strata.
+    if matches!(engine, Engine::LlamaCpp | Engine::Relic | Engine::Strata)
         || engine != Engine::Ninfer && has_experts(&name)
     {
         return None;

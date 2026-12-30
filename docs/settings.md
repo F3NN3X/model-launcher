@@ -50,6 +50,7 @@ Everything of the app is in `%LOCALAPPDATA%\ModelLauncher`:
 | `templates\` | Chat templates from the pages of models |
 | `claude-code.json`, `aider-models.json` | What Claude Code and Aider are given when they are opened from here |
 | `relic.py` | Starts strata-relic; written anew at each start |
+| `strata_run.py`, `strata\` | Asks Strata for models and starts it; what Strata remembers |
 | `updates\` | The installer of a newer version |
 
 Elsewhere:
@@ -79,7 +80,7 @@ The app writes this file, and everything in it can be set in the window. Close t
 | `model_id` | `"local-model"` | The name that presets share. `"qwen-local"` in a file from before it could be changed |
 | `models_folder` | none | One folder for all models |
 | `model_folders` | none | More folders to look in, each with `engine` and `path` |
-| `basalt_dir`, `ninfer_dir`, `ninfer_all_dir`, `llama_dir`, `relic_dir` | `C:\basalt` and so on | Your own copies of the engines |
+| `basalt_dir`, `ninfer_dir`, `ninfer_all_dir`, `llama_dir`, `relic_dir`, `strata_dir` | `C:\basalt` and so on | Your own copies of the engines |
 | `basalt_models_dir` | `C:\basalt-models` | Basalt's models, without one folder for all |
 | `managed` | none | Versions in use that the app installed, each with `engine` and `version` |
 | `on_demand` | `false` | Start the server when an app asks |
@@ -98,7 +99,7 @@ A preset is a `[[presets]]` table:
 ```toml
 [[presets]]
 name = "Qwen4 35B"
-engine = "basalt"            # basalt, ninfer, ninfer-all, llama-cpp, relic or other
+engine = "basalt"            # basalt, ninfer, ninfer-all, llama-cpp, relic, strata or other
 model = "Some-Model.basalt"  # a file name in the engine's models folder
 context = 262144
 kv = "nvfp4"

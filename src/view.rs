@@ -50,6 +50,7 @@ mod settings_page;
 mod sharing;
 mod sidebar;
 mod speed;
+mod strata_models;
 mod token;
 mod tuning;
 mod usage_page;
@@ -66,6 +67,7 @@ use remote_servers::RemoteServers;
 use servers::Servers;
 use sharing::Sharing;
 use speed::Test;
+use strata_models::Offers;
 use token::Token;
 use tuning::Tuning;
 
@@ -96,6 +98,7 @@ pub struct Launcher {
     tables: Vec<Pack>,
     jobs: Entity<Jobs>,
     hub: Hub,
+    strata: Offers,
     help: Help,
     token: Token,
     model_updates: ModelUpdates,
@@ -169,6 +172,7 @@ impl Launcher {
             tables,
             jobs,
             hub,
+            strata: Offers::default(),
             help,
             token: Token::load(),
             model_updates: ModelUpdates::load(),

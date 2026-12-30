@@ -39,6 +39,9 @@ pub const INTERRUPT: &str = "--interrupt";
 /// NInfer-all wants the second press within five seconds of the first.
 const BETWEEN_INTERRUPTS: Duration = Duration::from_millis(700);
 
+/// How often [`run`] looks whether it is over.
+const BETWEEN_LOOKS: Duration = Duration::from_millis(100);
+
 pub enum Event {
     Line(String),
     /// Sent last, once every process of the server is gone.
@@ -114,6 +117,71 @@ impl Process {
     pub fn kill(&self) {
         self.job.kill();
     }
+}
+
+/// How something that [`run`] ran came to its end.
+pub enum Ended {
+    Stopped,
+    Exited {
+        code: Option<i32>,
+        /// What it wrote as errors.
+        errors: Vec<String>,
+    },
+}
+
+/// Run `command` to its end, with all it starts, and pass on what it writes. It
+/// is ended when `stop` says so, or with this app.
+pub fn run(
+    mut command: Command,
+    stop: impl Fn() -> bool,
+    mut on_line: impl FnMut(&str),
+) -> io::Result<Ended> {
+    let job = Job::new()?;
+    let mut child = command
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    if let Err(err) = job.add(&child) {
+        let _ = child.kill();
+        return Err(err);
+    }
+    let (lines, written) = async_channel::unbounded();
+    let (failures, errors) = async_channel::unbounded();
+    let readers = [
+        child.stdout.take().map(|out| read_lines(out, &lines)),
+        child.stderr.take().map(|err| read_lines(err, &failures)),
+    ];
+    let mut pass_on = || {
+        while let Ok(Event::Line(line)) = written.try_recv() {
+            on_line(&line);
+        }
+    };
+    let code = loop {
+        pass_on();
+        if let Some(status) = child.try_wait()? {
+            break status.code();
+        }
+        if stop() {
+            job.kill();
+            child.wait()?;
+            return Ok(Ended::Stopped);
+        }
+        thread::sleep(BETWEEN_LOOKS);
+    };
+    // Closes the pipes that the readers wait on.
+    job.kill();
+    for reader in readers.into_iter().flatten() {
+        let _ = reader.join();
+    }
+    pass_on();
+    let mut said = Vec::new();
+    while let Ok(Event::Line(line)) = errors.try_recv() {
+        said.push(line);
+    }
+    Ok(Ended::Exited { code, errors: said })
 }
 
 /// The helper's whole life; returns its exit code.

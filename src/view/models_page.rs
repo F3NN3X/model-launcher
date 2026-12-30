@@ -28,7 +28,7 @@ use crate::{
     jobs::{Finished, Job, Jobs, State, Work, gib},
     packs::{self, Pack},
     preset::Preset,
-    system,
+    strata, system,
     transfer::{self, Control},
     ui,
 };
@@ -145,6 +145,7 @@ impl Launcher {
         self.packs
             .iter()
             .chain(&self.tables)
+            .filter(|p| can_move(p.engine))
             .filter(|p| p.dir != self.config.models_dir(p.engine) && !jobs.is_moving(&p.path()))
             .collect()
     }
@@ -317,38 +318,41 @@ impl Launcher {
                 .small()
                 .disabled(busy)
         };
-        let actions = h_flex()
-            .gap(px(8.))
-            .children(lacks_table.then(|| {
-                button("find-table", "Find table").on_click(cx.listener(
-                    move |this, _, window, cx| this.find_in_hub(engine, "ngram", window, cx),
-                ))
-            }))
-            .children(newer.map(|wanted| {
-                let dir = pack.dir.clone();
-                let loads = self.jobs.read(cx).download_of(&wanted).is_some();
-                button("newer-model", "Update")
-                    .disabled(busy || loads)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.download_into(engine, dir.clone(), wanted.clone(), cx)
+        let actions =
+            h_flex()
+                .gap(px(8.))
+                .children(lacks_table.then(|| {
+                    button("find-table", "Find table").on_click(cx.listener(
+                        move |this, _, window, cx| this.find_in_hub(engine, "ngram", window, cx),
+                    ))
+                }))
+                .children(newer.map(|wanted| {
+                    let dir = pack.dir.clone();
+                    let loads = self.jobs.read(cx).download_of(&wanted).is_some();
+                    button("newer-model", "Update")
+                        .disabled(busy || loads)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.download_into(engine, dir.clone(), wanted.clone(), cx)
+                        }))
+                }))
+                .children((!pack.is_table()).then(|| {
+                    let pack = pack.clone();
+                    button("new-preset", "New preset").on_click(cx.listener(
+                        move |this, _, window, cx| this.add_preset_for(&pack, window, cx),
+                    ))
+                }))
+                .children(can_move(engine).then(|| {
+                    let pack = pack.clone();
+                    button("move", "Move…").on_click(cx.listener(move |this, _, window, cx| {
+                        this.move_model(pack.clone(), window, cx)
                     }))
-            }))
-            .children((!pack.is_table()).then(|| {
-                let pack = pack.clone();
-                button("new-preset", "New preset").on_click(
-                    cx.listener(move |this, _, window, cx| this.add_preset_for(&pack, window, cx)),
-                )
-            }))
-            .child(button("move", "Move…").on_click({
-                let pack = pack.clone();
-                cx.listener(move |this, _, window, cx| this.move_model(pack.clone(), window, cx))
-            }))
-            .child(button("delete-model", "Delete").on_click({
-                let pack = pack.clone();
-                cx.listener(move |this, _, window, cx| {
-                    this.confirm_delete_model(pack.clone(), window, cx)
-                })
-            }));
+                }))
+                .child(button("delete-model", "Delete").on_click({
+                    let pack = pack.clone();
+                    cx.listener(move |this, _, window, cx| {
+                        this.confirm_delete_model(pack.clone(), window, cx)
+                    })
+                }));
         ui::row(name.clone(), Some(about.join(" · ").into()), actions)
     }
 
@@ -419,10 +423,17 @@ impl Launcher {
             return;
         }
         let presets = self.presets_left_without(&pack);
+        // Strata's files are in several folders, and some may be shared.
+        let (what, bytes) = match pack.engine {
+            Engine::Strata => (
+                format!("What no other model in {} uses", pack.dir.display()),
+                strata::own_files(&pack.path()).1,
+            ),
+            _ => (pack.path().display().to_string(), pack.bytes),
+        };
         let mut about = format!(
-            "{} is deleted for good, not moved to the Recycle Bin. This frees {}.",
-            pack.path().display(),
-            gib(pack.bytes)
+            "{what} is deleted for good, not moved to the Recycle Bin. This frees {}.",
+            gib(bytes)
         );
         about.push_str(match presets.len() {
             0 => "",
@@ -493,7 +504,14 @@ impl Launcher {
         }
         let presets = self.presets_left_without(pack);
         // The first part goes first: while it is in use, none is deleted.
-        match packs::files_of(&path).iter().try_for_each(fs::remove_file) {
+        let deleted = match pack.engine {
+            Engine::Strata => strata::delete(&path),
+            _ => packs::files_of(&path)
+                .iter()
+                .try_for_each(fs::remove_file)
+                .map_err(Into::into),
+        };
+        match deleted {
             Ok(()) => {
                 // The copy that strata-relic made of it.
                 if pack.engine == Engine::Relic {
@@ -502,7 +520,7 @@ impl Launcher {
                 self.delete_presets(&presets, window, cx)
             }
             Err(err) => {
-                let note = format!("{} was not deleted: {err}", path.display());
+                let note = format!("{} was not deleted: {err:#}", path.display());
                 window.push_notification(Notification::error(note), cx);
             }
         }
@@ -619,7 +637,7 @@ impl Launcher {
     ) {
         if let Some(from) = match &done.work {
             Work::Move(from) => from.parent(),
-            Work::Download(_) | Work::Install { .. } => None,
+            Work::Download(_) | Work::Fetch { .. } | Work::Install { .. } => None,
         } {
             let own = self.config.models_dir(done.engine);
             if done.engine == Engine::Basalt && done.dir == own {
@@ -641,12 +659,13 @@ impl Launcher {
                     self.fresh.push((done.engine, done.file.clone()));
                 }
             }
+            Work::Fetch { .. } => self.fresh.push((done.engine, done.file.clone())),
             Work::Move(_) => {}
         }
         let name = work_name(&done.work, &done.file);
         let what = match done.work {
             Work::Install { .. } => format!("{name} is installed and used from the next start"),
-            Work::Download(_) => format!("{name} is downloaded"),
+            Work::Download(_) | Work::Fetch { .. } => format!("{name} is downloaded"),
             Work::Move(_) => format!("{name} is now in {}", done.dir.display()),
         };
         if window.is_window_active() {
@@ -659,6 +678,11 @@ impl Launcher {
             notify("job", what, page, cx);
         }
     }
+}
+
+/// Strata notes where the files of a model are, in more places than one.
+fn can_move(engine: Engine) -> bool {
+    engine != Engine::Strata
 }
 
 /// A preset in the list of those to delete.
@@ -682,7 +706,7 @@ fn job_row(job: &Job, is_behind: bool, cx: &Context<Launcher>) -> AnyElement {
             .small()
     };
     let stop = if is_move { "Cancel" } else { "Pause" };
-    let is_download = matches!(job.work, Work::Download(_));
+    let is_download = job.is_download();
     let buttons = if job.state == State::Waiting && is_download {
         let first = is_behind.then(|| {
             button("first-job", "Load next").on_click(cx.listener(move |this, _, _, cx| {
@@ -764,7 +788,11 @@ fn progress_text(job: &Job) -> String {
         State::Running if job.is_checking() => "Checking that it arrived intact".into(),
         State::Running => {
             let verb = match job.work {
-                Work::Download(_) | Work::Install { .. } => "Downloading",
+                // Not all that Strata does is downloading.
+                Work::Fetch { .. } if !job.note().is_empty() => {
+                    return format!("{} · {amount}", job.note());
+                }
+                Work::Download(_) | Work::Fetch { .. } | Work::Install { .. } => "Downloading",
                 Work::Move(_) => "Moving",
             };
             let speed = job

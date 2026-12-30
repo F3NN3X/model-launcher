@@ -100,6 +100,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
         &[
             "Choosing an engine",
             "Installing and updating engines",
+            "Strata",
             "Several models at once",
             "Starting on request",
             "Servers you already have",
@@ -343,6 +344,7 @@ pub const TOPICS: &[Topic] = &[
                 "Basalt and ninfer offer DFlash 2 and MTP. Which is faster depends on the model, and **Fastest settings** can find out.",
                 "llama.cpp can use layers that some models have for it, or a draft model in a file of its own",
                 "NInfer-all decides by itself and has no setting",
+                "Strata uses the drafter that it has for the model",
                 "strata-relic has DFlash 2, from a file that is downloaded with the model",
             ]),
             Text(
@@ -548,7 +550,7 @@ pub const TOPICS: &[Topic] = &[
         about: "Where the model files are, and using one folder for all",
         blocks: &[
             Text(
-                "Each engine has its own folder for models. With **One folder for all models** you choose one place, such as D:\\models, and each engine gets a folder in it: basalt, ninfer, ninfer-all, llama.cpp and strata-relic.",
+                "Each engine has its own folder for models. With **One folder for all models** you choose one place, such as D:\\models, and each engine gets a folder in it: basalt, ninfer, ninfer-all, llama.cpp, strata-relic and strata.",
             ),
             List(&[
                 "**Move them here** moves the models you have to the new folder. Until then they are used from where they were.",
@@ -617,6 +619,7 @@ pub const TOPICS: &[Topic] = &[
                 "NInfer-all is a fork of ninfer that also runs Qwen4 and DeepSeek",
                 "llama.cpp runs .gguf files on almost any card, or without one. It has the most models by far.",
                 "strata-relic runs one model, Qwen4 35B in its GSQ-RCO version, on NVIDIA cards from the RTX 20 and GTX 16 on. It reads text only and answers one request at a time.",
+                "Strata runs about 15 kinds of models from Qwen, Meta, Mistral, DeepSeek, Tencent and others, also ones that are much larger than the video memory",
             ]),
             Text(
                 "With an NVIDIA card of the 50 series, start with Basalt. With any other card, or for a model that only exists as .gguf, take llama.cpp. You can install several and use them side by side.",
@@ -631,6 +634,30 @@ pub const TOPICS: &[Topic] = &[
             "Servers you already have",
             "What runs on this PC",
         ],
+    },
+    Topic {
+        title: "Strata",
+        about: "Its own list of models, and what it decides by itself",
+        blocks: &[
+            Text(
+                "Strata knows its models, what each needs and how to run it on this PC. So **Get models** shows its own list instead of Hugging Face, by family and with every version. The estimates of what works are Strata's.",
+            ),
+            List(&[
+                "Strata loads a model itself, with the engine for it and for your card, its image reader and its drafter. You can pause that and carry on later. The speed limit for downloads does not apply.",
+                "A preset only has the context, vision and drafting. Strata picks the rest by the model and the card.",
+                "**Extra options** takes those of the command strata launch, such as --parallel 2 or --kv int8",
+                "Files that several models share are loaded once, and stay as long as one of the models does",
+                "Its models cannot be moved, as Strata notes where their files are",
+            ]),
+            Text(
+                "After an update of Strata, the first start of a model loads the new engine for it, which takes longer.",
+            ),
+        ],
+        places: &[
+            ("Get models", Place::GetModels),
+            ("Engines", Place::Engines),
+        ],
+        related: &["Choosing an engine", "Get models", "Extra options"],
     },
     Topic {
         title: "Installing and updating engines",

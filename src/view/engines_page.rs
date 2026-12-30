@@ -37,7 +37,7 @@ struct Known {
 #[derive(Default)]
 pub(super) struct Engines {
     /// In the order of [`Engine::ALL`].
-    known: [Known; 5],
+    known: [Known; Engine::ALL.len()],
     asked: Option<Instant>,
     /// What Basalt says about this PC.
     checks: Option<Result<Vec<Check>, SharedString>>,
@@ -230,6 +230,9 @@ impl Launcher {
             Engine::NinferAll => "A fork of ninfer that also runs Qwen4 and DeepSeek",
             Engine::LlamaCpp => "Runs on any card, or without one. For .gguf models",
             Engine::Relic => "Qwen4 35B on cards with little memory, such as the RTX 3060",
+            Engine::Strata => {
+                "Many models from Qwen, Meta, Mistral, DeepSeek and others, also larger than the card"
+            }
             Engine::Other => "",
         };
         let latest = &self.engines.known[engine as usize].latest;

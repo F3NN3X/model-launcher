@@ -7,7 +7,7 @@ Install, the first model, starting and stopping, and the tray
 ## What you need
 
 - Windows 10 version 1809 or newer, or Windows 11, on x64
-- A graphics card helps a lot. Basalt, the ninfers and strata-relic need one from NVIDIA; llama.cpp also runs on cards from AMD and Intel, or without one.
+- A graphics card helps a lot. Basalt, the ninfers and strata-relic need one from NVIDIA; llama.cpp also runs on cards from AMD and Intel, or without one. Strata has engines for cards from NVIDIA, AMD and Intel.
 - Room on a drive: models take from under 1 GB to well over 100 GB
 
 ## Install

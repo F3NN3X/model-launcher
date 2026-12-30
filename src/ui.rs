@@ -104,6 +104,9 @@ pub mod color {
     pub fn relic() -> Hsla {
         pick(0xB5D46A, 0x556B0E)
     }
+    pub fn strata() -> Hsla {
+        pick(0x5CCB8F, 0x0B7046)
+    }
 }
 
 /// The kit's theme with these colours mapped onto gpui-component's tokens, so
@@ -315,6 +318,7 @@ pub fn engine_tag(engine: Engine) -> Div {
         Engine::NinferAll => color::ninfer_all(),
         Engine::LlamaCpp => color::llama(),
         Engine::Relic => color::relic(),
+        Engine::Strata => color::strata(),
         Engine::Other => color::text_secondary(),
     };
     tag(engine.name(), color)
